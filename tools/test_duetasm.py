@@ -45,7 +45,7 @@ class Shared(unittest.TestCase):
 
     def test_paths_that_meet_again(self):
         self.ok("s: edge.A ck 1 +d1\n blast e\n pull.A\n e: edge.A ck 0 +d1\n jmp s")
-        self.ok("s: edge.A ck 1 +d1\n l: blast e\n pull.A\n jmp l\n e: edge.A ck 0 +d1\n jmp s")
+        self.ok("s: edge.A ck 1 +d1\n bnotA e\n l: blast e\n pull.A\n jmp l\n e: edge.A ck 0 +d1\n jmp s")
 
     def test_shared_values(self):
         self.ok("s: edge.A ck 1 +d1\n get.A d\n edge.A ck 0 +d1\n b1 s\n edge.A ck 1 +d1\n jmp s")
@@ -81,7 +81,34 @@ class Shared(unittest.TestCase):
 
     def test_nobody_gets_lost(self):
         self.bad("bA spin\n halt\n spin: jmp spin", "no shared step")
-        self.ok("s: edge.A ck 1\n l: blast e\n pull.A\n jmp l\n e: edge.A ck 0\n jmp s")
+        self.ok("s: edge.A ck 1\n bnotA e\n l: blast e\n pull.A\n jmp l\n e: edge.A ck 0\n jmp s")
+        # B never pulls, so it never sees the last byte
+        self.bad("s: edge.A ck 1\n l: blast e\n pull.A\n jmp l\n e: edge.A ck 0\n jmp s", "no shared step")
+        self.bad("spin: bA spin\n halt", "no shared step")
+        self.bad("s: edge.A ck 1\n l: pull.A\n bA l\n edge.A ck 0\n jmp s", "no shared step")
+        self.bad("s: edge.A ck 1\n l: cmp.A x y\n bf l\n edge.A ck 0\n jmp s", "no shared step")
+        self.ok("s: edge.A ck 1\n bnotA e\n ldi c 9\n l: djnz l\n e: edge.A ck 0\n ldi c 1\n jmp s")
+        self.bad("s: edge.A ck 1\n bnotA e\n l: ldi c 9\n djnz l\n e: edge.A ck 0\n ldi c 1\n jmp s", "no shared step")
+        self.bad("edge.A ck 1\n blast e\n halt\n e:", "no instruction")
+
+    def test_offers_are_kept(self):
+        self.ok("s: edge.A ck 0\n offer.A ck=1 d=0\n bf e\n edge.A ck 1 +d1\n jmp s\n e: edge.A d 0\n edge.A d 1\n jmp s")
+        for f0, f1 in (("d 0", "ck 1"), ("ck 0", "d 0"), ("ck 1", "ck 1")):
+            self.bad(f"offer.A ck=1 d=0\n bf e\n edge.A {f0} +d1\n halt\n e: edge.A {f1}\n halt", "edge that F stands for")
+        self.bad("offer.A ck=1 d=0\n bf e\n edge.B ck 1 +d1\n halt\n e: edge.A d 0\n halt", "edge that F stands for")
+        self.bad("offer.A ck=1 d=0\n halt", "edge that F stands for")
+        changes = "s: edge.A ck 1\n get.A d\n offer.A ck=0 d~\n bf e\n edge.A ck 0\n jmp s\n e: b1 g\n edge.A d {}\n halt\n g: edge.A d {}\n halt"
+        self.ok(changes.format(1, 0))
+        self.bad(changes.format(0, 1), "edge that F stands for")
+
+    def test_least_significant_bit_first(self):
+        text = """.line q 2\n .line cs 3\n set.A ck 0\n ldi sa 0\n ldi x 128\n mov.A sa x\n pull.A\n edge.A cs 0\n get.A d +d2
+            stream.A ck d q +d1 {}\n edge.A cs 1\n bsa1 e\n halt\n e: edge.A ck 1\n halt"""
+        self.bad(text.format("lsb"), "only one party")
+
+    def test_private_queue_data_leaves_apart(self):
+        self.bad("ldi o 0\n ldi x 0\n.apart\n pull.A\n.together\n edge.A ck 1\n cmp o x\n bf e\n halt\n e: edge.A ck 0\n halt",
+                 "only one party")
 
     def test_nonblocking_pull_tells_only_its_party(self):
         self.bad("s: edge.A ck 1\n pull.A nb\n bf s\n edge.A ck 0\n jmp s", "only one party")

@@ -1,10 +1,17 @@
 ; I2C, 7-bit addresses, clock stretching, repeated START.
 ; A is the controller, B the target. K holds the target's address << 1.
-; d1 = quarter period, d2 = half period, d3 = data setup when stretching: 3 more than a multiple of 4,
-; so that the target is back in time to see the clock rise
+; d1 = quarter period, d2 = half period, d3 = data setup when stretching: at least 7, and 3 more than a
+; multiple of 4, so that the target is back in time to see the clock rise
 ; Both lines are open drain (set od = 0b0011).
 .line scl 0
 .line sda 1
+
+; the end of a clock pulse, unless a controller breaks off with START or STOP
+.macro fall
+        offer.A scl=0 sda~
+        bf      cond
+        edge.A  scl 0 +d2
+.end
 
 idle:   clr
         pull.A
@@ -15,9 +22,7 @@ addr:   ldi     c 8
 abit:   put.A   sda +d1
         edge.A  scl 1 +d1 wired ; wired: wait until the line really is high
         get.A   sda
-        offer.A scl=0 sda~      ; another controller may break off and start again
-        bf      cond
-        edge.A  scl 0 +d2
+        fall
         djnz    abit
         ldi     y 0xfe
         mov.B   x sa
@@ -29,7 +34,7 @@ abit:   put.A   sda +d1
         set.B   sda 0           ; ACK
         edge.A  scl 1 +d2 wired
         get.B   sda
-        edge.A  scl 0 +d2
+        fall
         b1      nack
         bsa1    read
 
@@ -41,16 +46,14 @@ wnext:  pull.A                  ; after the last byte this yields the STOP or
 wbit:   put.A   sda +d1
         edge.A  scl 1 +d1 wired
         get.A   sda
-        offer.A scl=0 sda~      ; A chooses: a data bit, or START/STOP
-        bf      cond
-        edge.A  scl 0 +d2
+        fall                    ; A chooses: a data bit, or START/STOP
         djnz    wbit
         push.A
         set.A   sda 1
         set.B   sda 0           ; ACK
         edge.A  scl 1 +d2 wired
         get.B   sda
-        edge.A  scl 0 +d2
+        fall
         set.B   sda 1
         b1      nack
         jmp     wnext
@@ -68,14 +71,14 @@ read:   set.B   scl 0           ; stretch until there is data
 rbit:   put.B   sda
         edge.A  scl 1 +d2 wired
 rget:   get.B   sda
-        edge.A  scl 0 +d2
+        fall
         djnz    rbit
         push.B
         set.B   sda 1
         put.A   sda last        ; NACK the last byte
         edge.A  scl 1 +d2 wired
         get.A   sda
-        edge.A  scl 0 +d2
+        fall
         b1      wnext
         set.A   sda 1
         jmp     read

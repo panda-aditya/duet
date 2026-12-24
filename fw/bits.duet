@@ -1,6 +1,7 @@
 ; Clocked words of any length from 1 to 8 bits, MSB first, both ways, with a select line: shift
 ; registers, DACs, sensors and the like, where SPI's whole bytes don't fit.
 ; Host sets k = bits per word, d1 = half a clock period, d2 = select to first bit (at least 16 clocks).
+; A controller outside must keep the select low for 24 clocks after its last clock edge.
 ; Transmit words are left-aligned in their byte. Received ones are right-aligned.
 .line sck  0
 .line mosi 1

@@ -130,7 +130,7 @@ module duet_core (
         .cfg_we(cfg_we && sel), .cfg_addr(cfg_addr), .cfg_wd(wd), .cfg_rd(cfg_rds[i*16 +: 16]),
         .clr_flags(clr_we && sel), .tx_lost(tx_we && sel && txf_full && !txpop),
         .tx_valid(txv), .tx_data(txq), .tx_pop(txpop),
-        .rx_full(rxfull), .rx_push(rxpush), .rx_data(rxd),
+        .rx_full(rxfull && !(rx_pop && sel)), .rx_push(rxpush), .rx_data(rxd),
         .drv_oe(oe_f[i*4 +: 4]), .drv_val(val_f[i*4 +: 4]), .map(maps[i*16 +: 16]), .flags(fl));
     duet_fifo #(.W(10)) txf (
 `ifdef FORMAL
