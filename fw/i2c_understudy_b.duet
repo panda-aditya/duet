@@ -1,0 +1,118 @@
+; I2C understudy for a target (role B). It follows a real target in silence. When that stops acknowledging
+; its address or data, the understudy steps in on that very bit, and the controller notices nothing.
+; It then receives from the byte it acknowledged on, and answers reads from its own queue.
+; K holds the target's address << 1. d1 = quarter period, d2 = half period, d3 = data setup when stretching.
+; d1 + d3 after the clock falls the controller must have let go of its last bit; the understudy pulls the line
+; low at most 32 clocks later, and the clock may rise then. Open drain (od = 0b0011).
+; It can't hide a target that dies while it pulls the data line low: with the clock high, that is a STOP.
+; Otherwise as in fw/i2c.duet.
+.line scl 0
+.line sda 1
+
+; the acknowledge of the target, or of its understudy
+.macro ack
+        set.A   sda 1
+        chk     sda 0 +d1       ; the controller may take this long to let go of its last bit
+        chk     sda 0 +d3       ; is anybody acknowledging?
+        bnf     acked@
+        cmpb    x k             ; no. Is this message for the target?
+        bf      acked@
+        clr.B                   ; step in
+        set.B   sda 0
+acked@: edge.A  scl 1 wired
+        get.B   sda
+        push.A                  ; only who took part in the acknowledge passes the byte on
+.end
+
+; the end of a clock pulse, unless a controller breaks off with START or STOP
+.macro fall
+        offer.A scl=0 sda~
+        bf      cond
+        edge.A  scl 0 +d2
+.end
+
+idle:   clr
+        ldi     x 1
+        ldi     y 0
+        cmp.B   x y
+        quit.B                  ; stand by: follow every step, drive nothing
+        pull.A
+        anc.A
+        edge.A  sda 0 +d2       ; START
+        edge.A  scl 0 +d2
+addr:   ldi     c 8
+abit:   put.A   sda +d1
+        edge.A  scl 1 +d1 wired ; wired: wait until the line really is high
+        get.A   sda
+        fall
+        djnz    abit
+        ldi     y 0xfe
+        mov     x sa
+        and     x y
+        ack
+        fall
+        b1      nack
+        bsa1    read
+
+; ---- A writes ----
+        set.B   sda 1
+wnext:  pull.A                  ; after the last byte this yields the STOP or
+        anc.A                   ; repeated-START level instead of data. The host may take
+        ldi     c 8             ; its time: the clock stays low until A goes on
+wbit:   put.A   sda +d1
+        edge.A  scl 1 +d1 wired
+        get.A   sda
+        fall                    ; A chooses: a data bit, or START/STOP
+        djnz    wbit
+        ack
+        fall
+        set.B   sda 1
+        b1      nack
+        jmp     wnext
+
+; ---- B sends, A acknowledges all but the last ----
+read:   set.B   scl 0           ; stretch until there is data
+        pull.A
+        pull.B
+        anc
+        ldi     c 8
+        put.B   sda
+        set.B   scl 1 +d3
+        edge.A  scl 1 +d2 wired
+        jmp     rget
+rbit:   put.B   sda
+        edge.A  scl 1 +d2 wired
+rget:   get.B   sda
+        fall
+        djnz    rbit
+        push.B
+        set.B   sda 1
+        put.A   sda last        ; NACK the last byte
+        edge.A  scl 1 +d2 wired
+        get.A   sda
+        fall
+        b1      wnext
+        set.A   sda 1
+        jmp     read
+
+; ---- nobody answered: A drops the rest of the message ----
+nack:   fault.A
+        bnotA   wnext
+drop:   blast   wnext
+        pull.A
+        jmp     drop
+
+; ---- the line changed while the clock was high ----
+cond:   b1      again           ; it was high, so it fell: repeated START
+        edge.A  sda 1 +d2       ; it was low, so it rose: STOP
+        jmp     idle
+again:  edge.A  sda 0 +d2
+        clr
+        ldi     x 1
+        ldi     y 0
+        cmp.B   x y
+        quit.B                  ; stand by: follow every step, drive nothing
+        pull.A
+        anc.A
+        edge.A  scl 0 +d2
+        jmp     addr

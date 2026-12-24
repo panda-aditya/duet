@@ -21,11 +21,16 @@ bit:    put.B   miso            ; the target presents a bit
 Start a thread as A and it is the SPI controller. Start another as B from the same words and it is
 the target. Start a third as a monitor and it reports both directions without touching the bus.
 
+**The understudy.** A silent monitor knows as much as the parties do, so it can become one of them in the middle of a message.
+Unplug an I2C target and a listening thread gives the very acknowledge that went missing: the controller never notices. Unplug a
+controller that left the bus stuck, and a listening thread sends exactly the clocks that the target still waits for.
+
 | Program | Words | Tested against |
 |---|---|---|
 | [uart](fw/uart.duet) | 17 | senders and a listener 3% off speed |
 | [spi](fw/spi.duet), [spi_fast](fw/spi_fast.duet) | 26, 13 | a reference target at 10 MHz and controller at 7.5 MHz, in all four modes |
 | [i2c](fw/i2c.duet) | 91 | a reference controller and target: repeated START, stretching, NACK |
+| [i2c_understudy_b](fw/i2c_understudy_b.duet), [_a](fw/i2c_understudy_a.duet) | 109, 107 | a target and a controller that lose power at many different moments |
 | [can](fw/can.duet) | 314 | a reference node 0.1% off speed: stuffing, CRC, arbitration, 125 and 250 kbit/s |
 | [onewire](fw/onewire.duet) | 51 | a reference master and ROM part |
 | [ps2](fw/ps2.duet) | 50 | a reference keyboard and host |

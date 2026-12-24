@@ -189,6 +189,19 @@ class I2cController:
         self.out[1] = 1; self.done = True
 
 
+class Mortal:
+    """Any device, until clock `dies`: then it loses power and lets go of everything. `pulling` tells
+    whether it was driving a line at that moment."""
+    def __init__(self, dev, dies): self.dev, self.dies, self.pulling = dev, dies, False
+
+    def step(self, n, pads, drive):
+        if n >= self.dies: return
+        self.pulling = False
+
+        def watch(pin, v): self.pulling = True; drive(pin, v)
+        self.dev.step(n, pads, watch)
+
+
 class I2cTiming:
     """Bus timing checker: SDA must be stable while SCL is high except for START/STOP."""
     def __init__(self, scl, sda):

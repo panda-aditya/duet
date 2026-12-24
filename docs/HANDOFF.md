@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=59 PASS=59; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=64 PASS=64; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -38,7 +38,19 @@ READMEs of 213 repos found on GitHub, then the closest ones read) found other en
 | Parthiv191/JS-ASIC | one owner-labelled program for controller, target or monitor; 29 protocols; FPGA runs; passes precheck at 40 MHz; learning bus fuzzer |
 | Watcher-ux/protoemu-lab-b | one program for A, B or monitor, with proofs that both ends agree; two messages on one wire. It also cites work from 2002 and 2026 |
 
-What may still set Duet apart, not yet checked against them: all parties proved to hold the same T, samples and F after every
+**What sets Duet apart: the understudy.** A thread that has only listened knows T, the samples and the place in the program as well
+as the parties do. So it can become one of them in the middle of a message, from firmware alone (`clr.B` after `quit.B`):
+
+- `fw/i2c_understudy_b.duet`: the target dies, and the understudy gives the very acknowledge that went missing. The controller sees no error,
+  and no byte is lost or doubled.
+- `fw/i2c_understudy_a.duet`: the controller dies and leaves the target holding SDA low, so the bus is stuck. The understudy knows how many bits
+  the target still has to send, clocks exactly those, refuses the next byte and sends a STOP.
+
+None of the 150 entries' READMEs searched on 24 Dec describes this. The nearest: RelWire's agents give a role up in mid-message, but don't take one;
+dhruvauppaluri's answers for a device after it was unplugged, from the next message on; wirelingo reloads one core while others run.
+fonsResearch's monitor already says which side broke the protocol, so don't claim that. These are their own descriptions; their code was not read.
+
+What may also set Duet apart, not yet checked against them: all parties proved to hold the same T, samples and F after every
 step, with `LATE` exactly when one can't; the proof that no thread can disturb another; an assembler that refuses programs whose parties
 could part unnoticed.
 
@@ -50,6 +62,7 @@ could part unnoticed.
 | Each program agrees with independent Python devices, on the side of A and on the side of B | same |
 | SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
 | CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
+| An understudy takes over from a target or a controller that dies, at 22 and 47 different moments; without it, the next message is lost after 7 of 22 deaths in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
 | **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
 | **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F. Exactly the parties that come too late are `LATE`, every party drives what it should on every clock, and T, F and the sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
 | The same for all of those, and for offers and bursts of 1-3 bits (for a burst's data only that the parties agree), by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
@@ -73,7 +86,21 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 
 ## Layout
 
-@@LAYOUT@@
+60 MHz closes in every corner, on GitHub run 51543242748 (branch `exp/rcgrt`: this design with this src/config.json).
+
+| | |
+|---|---|
+| Setup slack at 60 MHz | slow +0.74 ns, typical +6.6, fast +10.0 |
+| Hold slack | slow +0.41 ns, typical +0.16, fast +0.03 |
+| Routing, LVS, antennas, load | clean; all shapes on VPWR and VGND connected; IR drop below 0.4 mV |
+| Slowest edge | 1.80 ns; the library allows 2.5. 96 pins in the slow corner miss our own 1 ns target |
+| Pin to pin, with 10 ns for pads and multiplexer | typical 13.4 ns, slow 15.4 ns, up to 18 ns with a heavy load, of a 16.6 ns clock |
+
+The same design at 50 MHz (`exp/rc50`, run 51543234810) also closes, by 1.5 ns, and passes Tiny Tapeout's precheck. Precheck of the
+60 MHz one and the gate-level tests of both had not finished when this was written. `viewer` fails while the repo is private.
+
+What it took, in order: density 40% and synthesis for area (routing), the measured wire capacitance (13 ns), and repair after
+global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on setup.
 
 ## Decisions made on the way
 
@@ -121,13 +148,16 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 8. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
 9. If IHP's cell models show X on every flop under Icarus 12, it is the `delayed_*` nets in their timing checks, not the design.
    A copy with those nets renamed and the specify blocks removed works. Newer Icarus may not need it.
-10. No FPGA run. Nothing measured on hardware.
+10. I2C understudies: a target that dies while it pulls SDA low with the clock high makes a STOP, which nobody can hide; the next message
+    works. The image for a controller serves the understudy and monitors only. Either may be `LATE` when a device dies within a few clocks
+    of making an edge.
+11. No FPGA run. Nothing measured on hardware.
 
 ## Next steps
 
-1. A layout that passes timing, precheck and the gate-level tests (see Layout).
-2. Decide what sets Duet apart, now that its central idea turns out to be shared (see "The idea"). Read the three closest
-   entries' code and proofs before claiming anything against them.
+1. Precheck and gate-level tests of the 60 MHz layout (see Layout). It is the fallback: keep `exp/rcgrt`.
+2. Improve the design where it helps the entry, from similar designs elsewhere too; credit them and mind their licences. Aditya allowed changes to
+   the hardware on 24 Dec. Any such change means tests, proofs and layout again.
 3. **Write-up**, in Aditya's own words, once the design is finished, with the design understood well enough to defend.
    By 16 Jan, then two days' margin.
 4. Before submitting: make the repo public, enable Pages (the `viewer` job needs it), fill in the submission form.

@@ -16,3 +16,5 @@ The competition allows AI tools and asks entrants to describe their use.
 - 24 Dec 2026, second audit: the same model checked the fixes and reported 24 further points, most of them corner cases, four of them
   about what the proofs claimed, and 7 slips in the docs. Claude worked through them in the same way. HANDOFF.md lists what was left.
 - 24 Dec 2026, last: with the hardware frozen, Claude wrote the WS2812 and DALI programs, their reference devices and tests.
+- 24 Dec 2026, evening: Claude searched other entries' READMEs, found that the central idea was shared, and proposed and wrote the I2C understudies
+  after Aditya asked for something to set the design apart.

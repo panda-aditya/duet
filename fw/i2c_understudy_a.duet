@@ -1,0 +1,135 @@
+; I2C understudy for a controller (role A). A controller that dies while the target sends a 0 or acknowledges leaves
+; the target holding the data line low, and the bus is stuck: nobody can send a START. The understudy has followed every bit in silence, so
+; it knows how many the target still has to send. It clocks exactly those, refuses the next byte and sends a STOP.
+; This image is for the understudy and for monitors only: no thread can play the target or the controller with it.
+; A START or STOP while the clock is high for an acknowledge or a bit that the target sends is not recognised.
+; d1 = quarter period, d2 = half period, d3 = how long the clock may stand still before the controller
+; counts as dead: longer than the target ever stretches. Open drain (od = 0b0011). Otherwise as in fw/i2c.duet.
+.line scl 0
+.line sda 1
+
+; the end of a clock pulse, unless a controller breaks off with START or STOP
+.macro fall
+        offer.A scl=0 sda~
+        bf      cond
+        edge.A  scl 0 +d2
+.end
+
+idle:   clr
+        ldi     x 1
+        ldi     y 0
+        cmp.A   x y
+        quit.A                  ; stand by: follow every step, drive nothing
+        pull.A
+        anc.A
+        edge.A  sda 0 +d2       ; START
+        edge.A  scl 0 +d2
+addr:   ldi     c 8
+abit:   put.A   sda +d1
+        edge.A  scl 1 +d1 wired ; wired: wait until the line really is high
+        get.A   sda
+        fall
+        djnz    abit
+        ldi     y 0xfe
+        mov.B   x sa
+        and.B   x y
+        cmpb.B  x k
+        quit.B                  ; not my address: carry on as a silent observer
+        push.A
+        set.A   sda 1
+        set.B   sda 0           ; ACK
+        edge.A  scl 1 +d2 wired
+        get.B   sda
+.apart
+        edge.A  scl 0 to=d3     ; the clock stands still: the controller is gone
+        bf      askd
+        b1      nack            ; everybody saw this bit
+        bsa1    read
+.together
+
+; ---- A writes ----
+        set.B   sda 1
+wnext:  pull.A                  ; after the last byte this yields the STOP or
+        anc.A                   ; repeated-START level instead of data. The host may take
+        ldi     c 8             ; its time: the clock stays low until A goes on
+wbit:   put.A   sda +d1
+        edge.A  scl 1 +d1 wired
+        get.A   sda
+        fall                    ; A chooses: a data bit, or START/STOP
+        djnz    wbit
+        push.A
+        set.A   sda 1
+        set.B   sda 0           ; ACK
+        edge.A  scl 1 +d2 wired
+        get.B   sda
+.apart
+        edge.A  scl 0 to=d3     ; the clock stands still: the controller is gone
+        bf      wrote
+        set.B   sda 1
+        b1      nack
+.together
+        jmp     wnext
+
+; ---- B sends, A acknowledges all but the last ----
+read:   ldi     c 8
+        edge.A  scl 1 wired
+        jmp     rget
+rbit:   edge.A  scl 1 +d2 wired
+rget:   get.B   sda
+.apart
+        edge.A  scl 0 to=d3     ; the clock stands still: the controller is gone
+        bf      finish
+.together
+        djnz    rbit
+        push.B
+        set.B   sda 1
+        put.A   sda last        ; NACK the last byte
+        edge.A  scl 1 +d2 wired
+        get.A   sda
+        fall
+        b1      wnext
+        set.A   sda 1
+        jmp     read
+
+; ---- nobody answered: A drops the rest of the message ----
+nack:   fault.A
+        bnotA   wnext
+drop:   blast   wnext
+        pull.A
+        jmp     drop
+
+; ---- the line changed while the clock was high ----
+cond:   b1      again           ; it was high, so it fell: repeated START
+        edge.A  sda 1 +d2       ; it was low, so it rose: STOP
+        jmp     idle
+again:  edge.A  sda 0 +d2
+        clr
+        pull.A
+        anc.A
+        edge.A  scl 0 +d2
+        jmp     addr
+
+; ---- finish what the controller began: c counts the bits, this one included ----
+.apart
+askd:   ldi     c 9             ; gone during the acknowledge of the address: for a read, a whole byte follows
+        bsa1    finish
+wrote:  clr.A                   ; for a write, nothing more
+        anc.A
+        edge.A  scl 0
+        jmp     stop
+finish: clr.A
+        set.A   sda 1
+        anc.A
+        edge.A  scl 0
+        jmp     count
+clock:  edge.A  scl 1 +d2 wired
+        edge.A  scl 0 +d2
+count:  djnz    clock
+last:   edge.A  scl 1 +d2 wired ; not acknowledged: the target lets go
+        chk     sda 1
+        edge.A  scl 0 +d2
+        bf      last            ; not yet: a sliver of a clock pulse may have put it one bit behind
+stop:   set.A   sda 0 +d1
+        edge.A  scl 1 +d1 wired
+        edge.A  sda 1 +d2       ; STOP
+        jmp     idle
