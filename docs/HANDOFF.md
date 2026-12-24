@@ -75,6 +75,9 @@ could part unnoticed.
 | The checks notice bugs: 32 of 32 planted ones give a counterexample | `formal/mutants.sh` |
 | The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
 
+Gate level: the tests run some 30 times slower on the gates than on the RTL. The `gl_test` job therefore runs the representative set in test/Makefile;
+`test/gates.sh NETLIST PDK_ROOT [jobs] [pattern]` runs all of them here, side by side.
+
 CI runs the tests on every push. `gh workflow run formal` runs the proofs, about half an hour.
 
 ## Protocols nobody planned for
@@ -168,8 +171,8 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 7. Threads that talk to each other over a pin need the signal to go out and back in within one clock. See "Clock" in
    docs/info.md. (audit)
 8. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
-9. If IHP's cell models show X on every flop under Icarus 12, it is the `delayed_*` nets in their timing checks, not the design.
-   A copy with those nets renamed and the specify blocks removed works. Newer Icarus may not need it.
+9. Under Icarus 12, IHP's cell models show X on every flop: the `delayed_*` nets of their timing checks stay undriven. It is not the design.
+   `test/gates.sh` runs the tests on a copy of the models without those nets. GitHub's own gate-level job uses Icarus 13 and the models as they are.
 10. I2C understudies: a target that dies while it pulls SDA low with the clock high makes a STOP, which nobody can hide; the next message
     works. The image for a controller serves the understudy and monitors only. Either may be `LATE` when a device dies within a few clocks
     of making an edge.
