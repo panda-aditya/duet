@@ -10,7 +10,7 @@
 ; A's message, MSB first: ID bits 10-9 in the top of the first byte; ID bits 8-1; ID bit 0, RTR, 0, 0 and
 ; the 4-bit length; the data bytes. The program adds stuff bits and the CRC, waits for an idle bus,
 ; and drops out if another node wins arbitration.
-; The queue holds four words, so the host has to keep up: if a byte is not there in time, A lets go of the
+; The queue holds 16 words, so the host has to keep up: if a byte is not there in time, A lets go of the
 ; bus and the others see a broken frame.
 ; B and a monitor receive the same bytes (with ID bits 10-9 at the bottom of the first), then a byte
 ; that says how it went: 1 for a good frame, 0 for a bad one.

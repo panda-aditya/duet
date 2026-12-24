@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=93 PASS=93; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=102 PASS=102; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -46,6 +46,8 @@ a B for that: `clr` doesn't give a thread with the monitor role a part.
   and no byte is lost or doubled.
 - `fw/i2c_understudy_a.duet`: the controller dies and leaves the target holding SDA low, so the bus is stuck. The understudy knows how many bits
   the target still has to send, clocks exactly those, refuses the next byte and sends a STOP.
+- `fw/modbus.duet`: the same on an unrelated bus. A Modbus RTU device falls silent in the middle of its reply; the understudy, which holds the same
+  reply, compares every bit on the line with its own and fills in from the first 0 that is missing, within that bit. The CRC comes out right.
 
 None of the 150 entries' READMEs searched on 24 Dec describes this. The nearest: RelWire's agents give a role up in mid-message, but don't take one;
 dhruvauppaluri's answers for a device after it was unplugged, from the next message on; wirelingo reloads one core while others run.
@@ -70,6 +72,7 @@ could part unnoticed.
 | Full speed from a far end 0.25% off speed, low speed 1.5% off | tests `usb_listen_*` |
 | HDLC frames with NRZI, 2% off speed, aborts at seven places | tests `hdlc_*` |
 | An understudy takes over from a target or a controller that dies, at 22 and 47 different moments; without it, the next message is lost after 7 of 22 deaths in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
+| Modbus RTU: a device (reads, a write, an exception, others' and damaged requests), and an understudy that completes the reply of one that goes silent at 21 different moments | tests `modbus_*` |
 | **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
 | **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F. Exactly the parties that come too late are `LATE`, every party drives what it should on every clock, and T, F and the sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
 | The same for all of those, and for offers and bursts of 1-3 bits (for a burst's data only that the parties agree), by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
@@ -189,7 +192,9 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
     own registers is lost, unless the understudy's host has a copy. A target that dies while it pulls SDA low with the clock high makes a STOP, which nobody can hide; the next message
     works. The image for a controller serves the understudy and monitors only. Either may be `LATE` when a device dies within a few clocks
     of making an edge.
-11. No FPGA run. Nothing measured on hardware.
+11. Modbus understudy: it needs the same reply as the device, before the device begins. A live device that sends a 1 for the understudy's 0 is taken for
+    dead. At most 288 kbit/s. The controller's side is not in the image, and the assembler's check is off for all of it (`.apart`).
+12. No FPGA run. Nothing measured on hardware.
 
 ## Next steps
 

@@ -33,6 +33,59 @@ class Uart:
             else: drive(self.pin, self.frame[i])
 
 
+def modbus_crc(data):
+    """From the Modbus over serial line specification, 6.2.2: low byte first on the line."""
+    r = 0xFFFF
+    for byte in data:
+        r ^= byte
+        for _ in range(8):
+            carry = r & 1; r >>= 1
+            if carry: r ^= 0xA001
+    return [r & 255, r >> 8]
+
+
+class ModbusDevice:
+    """Holding registers: functions 3 (read) and 6 (write one). Answers 3.5 characters after a request, if it is for it and right."""
+    def __init__(self, pin, bit, addr, regs):
+        self.uart, self.bit, self.addr, self.regs, self.last, self.reply = Uart(pin, bit), bit, addr, dict(regs), 0, None
+
+    @staticmethod
+    def answer(addr, regs, req):
+        """The reply to a request, and what it does to the registers."""
+        if len(req) != 8 or req[0] != addr or modbus_crc(req[:-2]) != req[-2:]: return None
+        at, val = req[2] << 8 | req[3], req[4] << 8 | req[5]
+        if req[1] == 3 and all(at + i in regs for i in range(val)):
+            body = [addr, 3, 2 * val] + [x for i in range(val) for x in divmod(regs[at + i], 256)]
+        elif req[1] == 6 and at in regs: regs[at] = val; body = req[:6]
+        else: body = [addr, req[1] | 0x80, 2 if req[1] in (3, 6) else 1]
+        return body + modbus_crc(body)
+
+    def step(self, n, pads, drive):
+        u = self.uart
+        if u.rx0 is not None or u.frame is not None: self.last = n
+        u.step(n, pads, drive)
+        if u.rx and u.frame is None and not u.queue and n - self.last > 35 * self.bit:
+            r = self.answer(self.addr, self.regs, u.rx); u.rx = []
+            if r: u.queue = r
+
+
+class ModbusController:
+    """Sends requests one at a time; a reply ends after 1.5 characters of silence, and no character may come later than that."""
+    def __init__(self, pin, bit): self.uart, self.bit, self.replies, self.last, self.mute, self.starts = Uart(pin, bit), bit, [], 0, 0, []
+
+    def ask(self, body, spoil=0):
+        req = body + modbus_crc(body); req[-1] ^= spoil
+        self.uart.queue = list(req); self.mute = len(req); return req
+
+    def step(self, n, pads, drive):
+        u = self.uart; was = u.rx0
+        u.step(n, pads, drive)
+        if u.rx0 is not None: self.last = n
+        if u.rx0 is not None and was is None and not self.mute: self.starts.append(n)
+        if self.mute and len(u.rx) == self.mute: u.rx, self.mute, self.end = [], 0, n        # its own request
+        elif u.rx and not self.mute and n - self.last > 15 * self.bit: self.replies.append(u.rx); u.rx = []
+
+
 class SpiTarget:
     """Any mode. Data changes `tco` clocks after the edge that calls for it."""
     def __init__(self, sck, mosi, miso, cs, reply, mode=0, tco=0):

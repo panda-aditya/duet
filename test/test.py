@@ -1240,6 +1240,96 @@ async def a_dead_controller_blocks_the_bus(dut):
     assert sum(not ok for _, ok in ends) >= 6 and not any(ok for _, ok in acks)
 
 
+MB_BIT = 208                                                     # 288 kbit/s, 52 clocks to a quarter of a bit
+MB_D = (52, 6 * MB_BIT, 15 * MB_BIT)
+MB_REGS = {0: 0x1234, 1: 0x00FF, 2: 0xA500}
+
+
+async def modbus_ask(b, ctl, host, regs, body, dies=None, dev=None, spoil=0, wait=170):
+    """One request. `host` is the thread whose host answers it from `regs`. `dev` dies `dies` clocks after its reply begins.
+    Returns the controller's view."""
+    ctl.replies = []; req = ctl.ask(body, spoil)
+    heard = [x for _, x in await b.recv(host, len(req), limit=400)]; assert heard == req
+    reply = ModbusDevice.answer(0x11, regs, heard)
+    if reply: await b.write(TX, message(reply), host)
+    if dies is not None:
+        while not (dev.uart.frame or dev.uart.queue): await b.clocks(10)
+        await b.clocks(dies + 1); b.devices.remove(dev)
+    for _ in range(wait):
+        await b.clocks(2 * MB_BIT)
+        if ctl.replies: break
+    await b.clocks(20 * MB_BIT)
+    return ctl.replies, [reply] if reply else []
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def modbus_device(dut):
+    """Duet as the device: reads, a write, an exception. Requests for others and damaged ones get no answer."""
+    b = await bench(dut); await b.load("modbus"); regs = dict(MB_REGS); ctl = ModbusController(0, MB_BIT)
+    await b.run(0, B, [0], MB_D, k=0x1101, od=1); await b.clocks(20 * MB_BIT); b.devices.append(ctl)
+    for body, spoil, n in (([0x11, 3, 0, 0, 0, 3], 0, 11), ([0x12, 3, 0, 0, 0, 1], 0, 0), ([0x11, 3, 0, 0, 0, 1], 4, 0),
+                           ([0x11, 6, 0, 1, 0xBE, 0xEF], 0, 8), ([0x11, 3, 0, 1, 0, 1], 0, 7), ([0x11, 3, 0, 9, 0, 1], 0, 5)):
+        got, want = await modbus_ask(b, ctl, 0, regs, body, spoil=spoil, wait=30 + 6 * n)
+        assert got == want and sum(map(len, got)) == n, (body, got, want)
+    assert regs[1] == 0xBEEF and ctl.uart.errors == 0
+    await b.clean(0)
+
+
+async def modbus_dies(dut, moments):
+    """The device goes silent at each of these moments of its reply. The controller gets the whole reply, and no gap that ends a message."""
+    b = await bench(dut); await b.load("modbus")
+    for at in moments:
+        ctl, dev = ModbusController(0, MB_BIT), ModbusDevice(0, MB_BIT, 0x11, MB_REGS); b.devices[:] = [ctl, dev]
+        await b.run(0, B, [0], MB_D, k=0x1100, od=1); await b.clocks(20 * MB_BIT)
+        got, want = await modbus_ask(b, ctl, 0, dict(MB_REGS), [0x11, 3, 0, 0, 0, 2], at, dev)
+        assert got == want and len(got[0]) == 9 and ctl.uart.errors == 0, (at, got, want)
+        # FAULT says that the understudy had to send something: a 0 was still to come (the pull-up makes the 1s)
+        zeros = [i * MB_BIT for i, v in enumerate(v for x in want[0] for v in (0, *(x >> k & 1 for k in range(8)), 1)) if not v]
+        s = (await b.read(STATUS, 1, 0))[0]; assert not s & OVF
+        if zeros[-1] > at + 20: assert s & FAULT, (at, hex(s))
+        if zeros[-1] + MB_BIT < at: assert not s & FAULT, (at, hex(s))
+        await b.write(STATUS, [0], 0)
+    assert b.contention == 0
+
+
+# The reply is 90 bits of 208 clocks. The moments cover every part of a bit, and the gaps between bytes.
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def modbus_understudy_early(dut): await modbus_dies(dut, [0, 60, 130, 700, 1475, 2050, 2110])
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def modbus_understudy_middle(dut): await modbus_dies(dut, range(4000, 11000, 1009))
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def modbus_understudy_late(dut): await modbus_dies(dut, range(11400, 18600, 1187))
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def modbus_understudy_stands_by(dut):
+    """A device that lives: the understudy never touches the line. One that was dead before the request: it answers alone.
+    One that says something else: the understudy drops its own reply, or takes over, but is ready for the next request."""
+    b = await bench(dut); await b.load("modbus"); ctl, dev = ModbusController(0, MB_BIT), ModbusDevice(0, MB_BIT, 0x11, MB_REGS)
+    b.devices[:] = [ctl, dev]; await b.run(0, B, [0], MB_D, k=0x1100, od=1); await b.clocks(20 * MB_BIT); ask = [0x11, 3, 0, 0, 0, 2]
+    drove = [0]
+
+    class Watch:
+        def step(self, n, pads, drive): drove[0] += int(dut.uio_oe.value) & 1
+    b.devices.append(Watch())
+    for _ in range(2):
+        got, want = await modbus_ask(b, ctl, 0, dict(MB_REGS), ask); assert got == want and len(got[0]) == 9
+    assert drove == [0]; await b.clean(0)
+    dev.regs[0] = 0x1034                                         # a 0 where the understudy has a 1
+    got, want = await modbus_ask(b, ctl, 0, dict(MB_REGS), ask)
+    assert got != want and got[0][3:5] == [0x10, 0x34] and drove == [0]
+    assert (await b.read(STATUS, 1, 0))[0] & FAULT; await b.write(STATUS, [0], 0)
+    dev.regs[0] = 0x1234
+    got, want = await modbus_ask(b, ctl, 0, dict(MB_REGS), ask); assert got == want and drove == [0]; await b.clean(0)
+    b.devices.remove(dev)
+    got, want = await modbus_ask(b, ctl, 0, dict(MB_REGS), ask, wait=250); assert got == want and drove[0] > 0
+    assert (await b.read(STATUS, 1, 0))[0] & FAULT and ctl.uart.errors == 0
+
+
 # ---- self-clocked frames ------------------------------------------------------------------------------------
 
 FIRST = 0x200                                                    # in the receive queue: a frame starts with this byte
