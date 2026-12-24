@@ -112,7 +112,9 @@ def check_shared(words, origin=0, apart=()):
     1. A branch on a private value may send parties different ways, so all its paths must meet
        again before the next shared step: a timed instruction or a halt.
     2. A burst needs a shared bit count in c.
-    3. After anc, T is private until the next edge, so nothing may be sampled in between.
+    3. T is private at the start, after anc, and after an edge with a timeout, until the next edge without
+       one. Nothing may be sampled at an offset from it in between.
+    4. A shared step has to be within reach of every branch: a party in a loop of its own is lost.
     None of them applies to the instructions in `apart`, but whatever those change is private after.
     """
     n, R = len(words), {i: r for r, i in REG.items()}
@@ -131,6 +133,8 @@ def check_shared(words, origin=0, apart=()):
 
     def step(i):                              # does this instruction take part in the shared timeline?
         op, _, dt = dec(i)
+        if i in apart:
+            return False
         return op in (1, 4, 5, 6, 8, 11) or (op in (2, 3) and dt != 0) or (
             op == 0 and words[i] >> 4 & 15 == CTL["halt"])
 
@@ -140,9 +144,8 @@ def check_shared(words, origin=0, apart=()):
         if op == 0 and w >> 4 & 15 == CTL["anc"]:
             q.add("t")
         elif op == 1:
-            q.discard("t")
-            if w >> 2 & 3:
-                q.add("f")                    # the party that made the edge knows nothing of a timeout
+            # the party that makes the edge knows nothing of a timeout, and carries on in its own time
+            q = q | {"t", "f"} if w >> 2 & 3 else q - {"t"}
         elif op == 4:
             q.discard("b")                    # one shared bit does not make the rest of a word shared
             if who == PARTY["A"]:             # sa0 is bit 0 of sa, all that bsa1 and bsa0 look at
@@ -150,12 +153,14 @@ def check_shared(words, origin=0, apart=()):
         elif op in (5, 6):
             q.discard("f")
         elif op == 8:
-            q -= {"f", "sa", "sb", "b", "sa0"}
+            q.discard("f")                    # it may have been empty, or left half of a register alone
+            q.add("o")                        # the parties shift their own; a monitor doesn't
         elif op == 11:
             q.discard("b")
+            q.add("o")
             (q.add if w & 1 and "sa" in priv else q.discard)("sa0")
         elif op == 7 and not w >> 9 & 1:
-            q.add("o")
+            q |= {"o", "f"} if w >> 7 & 1 else {"o"}      # nb tells the party that pulled if it got anything
         elif op == 9:
             fn, rd, rs = w >> 7 & 7, R[w >> 4 & 7], R[w >> 1 & 7]
             dep = {rs} | (set() if fn == ALU["mov"] else {rd}) | ({"b"} if fn == ALU["crc"] else set())
@@ -200,7 +205,7 @@ def check_shared(words, origin=0, apart=()):
 
     # Unknown at the start: whatever the last program left there. F is cleared. The host gives every
     # party the same offsets, and the same k if the program uses it for more than one party's business.
-    state, extra, bad = {0: set(REG) - {"t", "k"} | {"b", "sa0"}}, {}, {}
+    state, extra, bad = {0: set(REG) - {"k"} | {"b", "sa0"}}, {}, {}
     todo = [0] if n else []
     while todo:
         i = todo.pop()
@@ -215,11 +220,13 @@ def check_shared(words, origin=0, apart=()):
             continue
         if op == 11 and "c" in priv:
             bad[i] = "the bit count in c is private to one party"
-        if op in (4, 5, 8, 11) and "t" in priv:
-            bad[i] = "samples at a T that is private since anc: an edge must come first"
+        if (op in (8, 11) or op in (4, 5) and words[i] >> 6 & 3) and "t" in priv:
+            bad[i] = "samples at a T that is private (from the start, anc or a timeout): an edge must come first"
         if op >= 12 and private(i, priv):
-            _, met = reach(succ(i))
-            if len(met) > 1:
+            seen, met = reach(succ(i))
+            if any(not reach([j])[1] for j in seen):
+                bad[i] = "tests something only one party knows, and may send it where no shared step follows"
+            elif len(met) > 1:
                 where = ", ".join(f"{origin + m:#05x}" for m in sorted(met))
                 bad[i] = f"tests something only one party knows, but leads to different shared steps ({where})"
             elif met:
@@ -264,6 +271,8 @@ def _encode(tok, lines, labels):
     def ln(s):
         return lines[s]
 
+    if name in ("edge", "set", "put", "offer", "pull") and who not in ("A", "B"):
+        raise ValueError(f"{name} needs .A or .B: the party that does it")
     if name in CTL:
         return CTL[name] << 4 | p
     if name == "edge":

@@ -125,8 +125,10 @@ class I2cTarget:
 
 class I2cController:
     """Runs messages, joined by repeated STARTs and ended by a STOP. Each is (address byte, data to
-    write or number of bytes to read). Waits for a stretched clock. Notes ACKs and what it reads."""
-    def __init__(self, scl, sda, quarter, messages, start):
+    write or number of bytes to read). Waits for a stretched clock. Notes ACKs and what it reads.
+    With false_start, breaks off the first address after that many bits with a repeated START."""
+    def __init__(self, scl, sda, quarter, messages, start, false_start=0):
+        self.false_start = false_start
         self.pin, self.q, self.messages, self.start = (scl, sda), quarter, messages, start
         self.out, self.acks, self.got, self.done = [1, 1], [], [], False
         self.script = self.run()
@@ -161,8 +163,11 @@ class I2cController:
         return r, (yield from self.bit(ack))
 
     def run(self):
+        if self.false_start:
+            self.out[1] = 0; yield from self.wait(2 * self.q); self.out[0] = 0
+            for i in range(self.false_start): yield from self.bit(self.messages[0][0] >> 7 - i & 1)
         for i, (addr, body) in enumerate(self.messages):
-            if i:                                                # repeated START
+            if i or self.false_start:                                                # repeated START
                 yield from self.wait(self.q); self.out[1] = 1
                 yield from self.wait(self.q); yield from self.rise()
             self.out[1] = 0; yield from self.wait(2 * self.q); self.out[0] = 0
@@ -246,9 +251,10 @@ class Script:
 
 
 class OneWireMaster(Script):
-    """Reset, then writes bytes, then reads n."""
-    def __init__(self, pin, us, send, n, start):
+    """Reset, then writes bytes, then reads n. A 1 is `one` us low (1 to 15), a 0 `zero` us (60 to 120)."""
+    def __init__(self, pin, us, send, n, start, one=6, zero=60):
         self.us, self.send, self.n, self.got, self.present = us, send, n, [], None
+        self.one, self.zero = one, zero
         super().__init__([pin], start)
 
     def low(self, us):
@@ -263,8 +269,8 @@ class OneWireMaster(Script):
         yield from self.reset()
         for byte in self.send:
             for i in range(8):
-                low = 6 if byte >> i & 1 else 60
-                yield from self.low(low); yield from self.wait((75 - low) * self.us)
+                low = self.one if byte >> i & 1 else self.zero
+                yield from self.low(low); yield from self.wait(max(75 - low, 6) * self.us)
         for _ in range(self.n):
             r = 0
             for i in range(8):
@@ -276,12 +282,15 @@ class OneWireMaster(Script):
 
 
 class Ps2Host:
-    """Reads on the falling clock; checks start, odd parity and stop."""
-    def __init__(self, clk, dat):
+    """Reads on the falling clock; checks start, odd parity and stop. Holds the clock low during `inhibit`,
+    a list of (from, to) in clocks, and forgets the byte that was on its way."""
+    def __init__(self, clk, dat, inhibit=()):
         self.clk, self.dat, self.prev, self.bits, self.got, self.errors = clk, dat, 1, [], [], 0
+        self.inhibit = inhibit
 
     def step(self, n, pads, drive):
         c = pads >> self.clk & 1
+        if any(a <= n < b for a, b in self.inhibit): drive(self.clk, 0); self.bits, self.prev = [], 0; return
         if self.prev and not c:
             self.bits.append(pads >> self.dat & 1)
             if len(self.bits) == 11:
@@ -391,9 +400,10 @@ class SwdTarget:
 
 
 class SwdHost(Script):
-    """ops: (request byte, None) to read or (request byte, value) to write. Notes (ack, data, parity ok)."""
-    def __init__(self, ck, io, half, ops, start):
-        self.half, self.ops, self.got = half, ops, []
+    """ops: (request byte, None) to read or (request byte, value) to write. Notes (ack, data, parity ok).
+    Starts with a line reset of `ones` ones and `zeros` zeros."""
+    def __init__(self, ck, io, half, ops, start, ones=53, zeros=8):
+        self.half, self.ops, self.got, self.ones, self.zeros = half, ops, [], ones, zeros
         super().__init__([ck, io], start); self.out = [0, 0]
 
     def clock(self, v):
@@ -409,7 +419,7 @@ class SwdHost(Script):
         return v
 
     def run(self):
-        for v in [1] * 56 + [0xE79E >> i & 1 for i in range(16)] + [1] * 53 + [0] * 8:
+        for v in [1] * 56 + [0xE79E >> i & 1 for i in range(16)] + [1] * self.ones + [0] * self.zeros:
             yield from self.clock(v)                              # line reset, JTAG-to-SWD, line reset
         for req, value in self.ops:
             for i in range(8): yield from self.clock(req >> i & 1)
@@ -456,6 +466,7 @@ class CanNode:
     what it hears. On one open-drain wire, or behind a CanTransceiver. Bit time in clocks, any fraction."""
     def __init__(self, pin, bit, queue=(), ack=True, spoil=False):
         self.pin, self.bit, self.queue, self.ack, self.spoil = pin, bit, list(queue), ack, spoil
+        self.dirty = None                                         # make this bit after the CRC dominant
         self.out, self.next, self.prev, self.phase, self.sampled, self.log = 1, 1, 1, 0, False, []
         self.quiet = 0
         self.script = self.run(); next(self.script)
@@ -512,10 +523,13 @@ class CanNode:
             if stuff and b == raw[-1]: self.next = 1; self.log.append("stuff error"); return
             if not stuff: got.append(b)
             raw.append(b)
-        good = can_crc(got[:-15]) == got[-15:]
-        self.next = 1; yield
+        good, dirty = can_crc(got[:-15]) == got[-15:], self.dirty if tx else None
+        self.next = int(dirty != 0); yield                         # CRC delimiter
         self.next = int(tx is not None or not good or not self.ack); acked = not (yield)
-        self.next = 1
+        for i in range(1, 9):                                      # ACK delimiter, end of frame
+            self.next = int(dirty != i)
+            if not (yield) and dirty != i: self.next = 1; self.log.append("form error"); return
+        self.next, self.quiet = 1, 8
         if tx: self.log.append("sent" if acked else "no ack"); self.queue.pop(0); return
         ident = int("".join(map(str, got[1:12])), 2)
         self.log.append((ident, n if got[12] else bytes(pack(got[19:-15])), good))

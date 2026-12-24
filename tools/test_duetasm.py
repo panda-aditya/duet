@@ -31,7 +31,7 @@ class Shared(unittest.TestCase):
     def test_apart(self):
         # each party looks for an idle line in its own time, then the edge brings them together
         idle = "s: pull.A\n anc.A\n{}w: chk d 1 +d1\n bf w\n{} edge.A ck 1\n get.A d\n b1 s\n edge.A ck 0\n jmp s"
-        self.bad(idle.format("", ""), "private since anc")
+        self.bad(idle.format("", ""), "T that is private")
         self.ok(idle.format(".apart\n", ".together\n"))
         self.bad("s: edge.A ck 1\n.apart\n ldi c 3\n chk d 1\n.together\n edge.A ck 0\nl: get.A d +d1\n djnz l\n jmp s",
                  "only one party")
@@ -49,7 +49,7 @@ class Shared(unittest.TestCase):
 
     def test_shared_values(self):
         self.ok("s: edge.A ck 1 +d1\n get.A d\n edge.A ck 0 +d1\n b1 s\n edge.A ck 1 +d1\n jmp s")
-        self.ok("s: chk d 0 +d1\n bf s\n edge.A ck 0 +d1\n jmp s")
+        self.ok("edge.A ck 1\n s: chk d 0 +d1\n bf s\n edge.A ck 0 +d1\n jmp s")
         self.ok("ldi c 8\n s: edge.A ck 1 +d1\n edge.A ck 0 +d1\n djnz s\n halt")
 
     def test_private_after_a_detour(self):
@@ -61,8 +61,30 @@ class Shared(unittest.TestCase):
 
     def test_burst_count_and_private_time(self):
         self.bad("mov.A c o\n s: edge.A ck 1 +d1\n burst.A ck d d +d1\n jmp s", "bit count")
-        self.bad("s: anc.A\n get.A d +d1\n edge.A ck 1 +d1\n jmp s", "private since anc")
+        self.bad("s: anc.A\n get.A d +d1\n edge.A ck 1 +d1\n jmp s", "T that is private")
         self.ok("s: anc.A\n edge.A ck 1 +d1\n get.A d +d1\n edge.A ck 0 +d1\n jmp s")
+
+    def test_who_drives(self):
+        for op in ("edge d 1", "set d 1", "put d", "offer ck=1 d=1", "pull"):
+            self.bad(op, "needs .A or .B")
+
+    def test_burst_leaves_private_values(self):
+        after = " ldi c 1\n edge.A ck 0\n {} ck d d +d1\n {}\n bf e\n edge.A d 1\n e: edge.A ck 0\n halt"
+        for op, use in (("burst.A", "cmp o c"), ("stream.A", "cmp o c"), ("stream.A", "cmp sa c")):
+            text = after.format(op, use) if op == "burst.A" else after.format(op, use).replace("ck d d", "ck d q")
+            self.bad(".line q 2\n" + text, "only one party")
+
+    def test_timeout_and_start_leave_time_private(self):
+        self.bad("s: edge.A ck 1 +d1 to=d2\n get.A d +d3\n edge.A ck 0\n jmp s", "T that is private")
+        self.ok("s: edge.A ck 1 +d1 to=d2\n edge.A ck 0\n get.A d +d3\n edge.A ck 0\n jmp s")
+        self.bad("ldi k 5\n cmp t k\n bf e\n edge.A ck 1\n e: edge.A d 0\n halt", "only one party")
+
+    def test_nobody_gets_lost(self):
+        self.bad("bA spin\n halt\n spin: jmp spin", "no shared step")
+        self.ok("s: edge.A ck 1\n l: blast e\n pull.A\n jmp l\n e: edge.A ck 0\n jmp s")
+
+    def test_nonblocking_pull_tells_only_its_party(self):
+        self.bad("s: edge.A ck 1\n pull.A nb\n bf s\n edge.A ck 0\n jmp s", "only one party")
 
 
 if __name__ == "__main__":

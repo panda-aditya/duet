@@ -14,8 +14,11 @@ module tt_um_panda_aditya_duet (
     input  wire       clk,
     input  wire       rst_n
 );
+  // rst_n may change at any moment; the core has to leave reset in one and the same cycle everywhere
+  reg [1:0] rs;
+  always @(posedge clk) rs <= {rs[0], rst_n};
   duet_core core (
-      .clk(clk), .rst_n(rst_n),
+      .clk(clk), .rst_n(rs[1]),
       .hsck(ui_in[0]), .hcs_n(ui_in[1]), .hmosi(ui_in[2]), .hmiso(uo_out[0]),
       .irq(uo_out[1]),
       .bidir_in(uio_in), .bidir_out(uio_out), .bidir_oe(uio_oe),

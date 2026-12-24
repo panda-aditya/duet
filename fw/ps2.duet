@@ -1,5 +1,7 @@
 ; PS/2, device to host. A is the device (it makes the clock), B the host.
 ; Open drain (set od = 0b0011). d1 = quarter period, d2 = half period (30 to 50 us).
+; A host that holds the clock low keeps A from starting, and if it does so during a byte, A sends that
+; byte again. A's k holds the byte meanwhile. (A monitor then loses its place: restart it.)
 ; Start bit, 8 data bits LSB first, odd parity, stop bit. Data is read on the falling clock.
 .line clk 0
 .line dat 1
@@ -7,21 +9,31 @@
         set.A   clk 1
         set.A   dat 1
 frame:  clr
-        ldi     x 1             ; x bit 0 becomes the odd parity of the byte
-        ldi     y 1
-        ldi     c 8
         pull.A
+        mov.A   k o
+again:  ldi     x 1             ; x bit 0 becomes the odd parity of the byte
+        ldi     y 1
+        mov.A   o k
         anc.A
+.apart                          ; first the clock has to be high for a whole period
+held:   ldi     c 4
+free:   chk     clk 1 +d1
+        bf      held
+        djnz    free
+.together
+        ldi     c 8
         set.A   dat 0           ; start bit
         edge.A  clk 0 +d1
         edge.A  clk 1 +d2
-bit:    put.A   dat +d1 lsb
+bit:    put.A   dat lsb
         edge.A  clk 0 +d1
         get.A   dat lsb
         crc     x y lsb         ; with y = 1: x bit 0 ^= bit
         edge.A  clk 1 +d2
+        chk     clk 1 +d1       ; still low: the host stops us
+        bf      stop
         djnz    bit
-        put.A   dat x +d1       ; parity
+        put.A   dat x           ; parity
         edge.A  clk 0 +d1
         get.B   dat
         crc     x y lsb         ; 0 if it is right
@@ -37,3 +49,6 @@ bit:    put.A   dat +d1 lsb
         bnf     frame
 bad:    fault
         jmp     frame
+
+stop:   set.A   dat 1
+        jmp     again

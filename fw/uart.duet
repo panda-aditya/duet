@@ -8,6 +8,7 @@ frame:  clr
         anc.A
         edge.A  tx 0 +d2        ; start bit: the listener takes its time from here
         chk     tx 0 +d1        ; middle of the start bit
+        bf      frame           ; high again: it was only a glitch
         ldi     c 8
 bit:    put.A   tx +d2 lsb      ; bit boundary
         get.A   tx +d1 lsb      ; middle of the bit

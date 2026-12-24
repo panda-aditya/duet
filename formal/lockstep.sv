@@ -4,9 +4,14 @@
 // A, B and a monitor start a step with the same T and sampled data, and execute the same
 // instruction, chosen freely, each at its own moment. When all three have finished it, either they
 // agree again on T, on both sampled streams and on F, or one of them has raised LATE.
-// So by induction over the steps of a program they agree for as long as nobody raises LATE.
+// So by induction over the steps of a program they agree for as long as nobody raises LATE. The step from
+// here to whole programs is an argument, not a proof: it rests on the assembler's checks (shared branches,
+// T shared before a sample) and leaves out timeouts, `stream` and queues, which only the tests cover.
+// Agreeing is not enough, so for STEP 1 `as_asked` also compares with what the instruction asks for: the level
+// and the drive on the pin, the clock it changed on, T, and the pad level at T for a sample.
 // STEP picks what is executed:
-//   1  one of edge (OP 1), set/rel (2), put (3), get (4), chk (5); any party, line, level and offset,
+//   1  one of edge (OP 1), set/rel (2), put (3), get (4), chk (5); any party (set, put, chk: or all), line,
+//      level and offset,
 //      open drain or not
 //   2  an offer followed by the edge that the offering party chose
 //   3  a burst of 1 to 3 bits, half period of HALF to MAXD clocks
@@ -98,11 +103,22 @@ module lockstep #(parameter MAXD = 6) (
     duet_thread u (.clk(clk), .rst_n(1'b1), .now(now), .nowl(nowl), .lines(s2),
         .x_en(en[g]), .ir(cnt == 0 ? ir1 : ir2), .pc(), .running(), .rd_val(), .rs_val(), .bit_o(),
         .alu_y(16'd0), .alu_f(1'b0), .cfg_we(1'b0), .cfg_addr(3'd0), .cfg_wd(16'd0), .cfg_rd(),
-        .clr_flags(1'b0), .tx_valid(1'b0), .tx_data(10'd0), .tx_pop(), .rx_full(1'b0), .rx_push(), .rx_data(),
+        .clr_flags(1'b0), .tx_lost(1'b0), .tx_valid(1'b0), .tx_data(10'd0), .tx_pop(), .rx_full(1'b0), .rx_push(), .rx_data(),
         .drv_oe(oe), .drv_val(val), .map(), .flags(), .f_state(), .f_key(key), .f_load(load),
         .f_init({ROLE, i_od[4*g +: 4], d1, d2, d3, 16'h3210, t0, i_sa, i_sb, i_c, i_f, i_end[g],
                  g == 2 ? 8'd0 : i_pin[8*g +: 8]}));
 
+    // when this party last changed its drive of the step's line, and what it had in o to begin with
+    reg  [15:0] at = 16'd0, o0 = 16'd0; reg [1:0] dq = 2'd0;
+    always @(posedge clk) begin
+      dq <= {oe[ir1[9:8]], val[ir1[9:8]]};
+      if (load) o0 <= key[155:140];
+      if (!load && cyc != 8'd1 && dq != {oe[ir1[9:8]], val[ir1[9:8]]}) at <= now - 16'd1;
+    end
+    // does it drive the line as asked? (what `put` takes from lst or x is not visible here)
+    wire want  = op != 4'd3 ? ir1[5] : ir1[4:3] == 2'd2 ? i_f : ir1[5] ? o0[0] : o0[15];
+    wire right = (op == 4'd3 && ir1[3]) || ((op == 4'd2 && ir1[4]) ? !oe[ir1[9:8]] :
+                 (oe[ir1[9:8]] == !(i_od[4*g + ir1[9:8]] && want) && val[ir1[9:8]] == want));
     wire        k_f = key[8];
     wire [15:0] k_t = key[27:12], k_sa = key[43:28], k_sb = key[59:44];
   end endgenerate
@@ -130,7 +146,7 @@ module lockstep #(parameter MAXD = 6) (
     legal = i_d1 <= MAXD && i_d2 <= MAXD && i_d3 <= MAXD && i_t <= 6'd52;
     if (at1[2:0] != 0 && at1[5:3] != 0 && at1[8:6] != 0) legal = 1'b0;     // the first one starts at 0
     if (`STEP == 1) begin
-      if (op != 4'd5 && !(who_a || who_b)) legal = 1'b0;
+      if (who == 2'd3 || (who == 2'd2 && (op == 4'd1 || op == 4'd4))) legal = 1'b0;
       if (op == 4'd1) begin
         if (ir1[3:2] != 2'd0) legal = 1'b0;                                // no timeout
         if (pads0[ln] == ir1[5]) legal = 1'b0;                             // it is an edge
@@ -172,9 +188,31 @@ module lockstep #(parameter MAXD = 6) (
   wire same_sa = p[0].k_sa == p[1].k_sa && p[0].k_sa == p[2].k_sa;
   wire same_sb = p[0].k_sb == p[1].k_sb && p[0].k_sb == p[2].k_sb;
   wire same_f  = p[0].k_f  == p[1].k_f  && p[0].k_f  == p[2].k_f;
+  // What the instruction asks for, without looking at how the threads do it.
+  wire [15:0] doff  = ir1[7:6] == 2'd0 ? 16'd0 : ir1[7:6] == 2'd1 ? d1 : ir1[7:6] == 2'd2 ? d2 : d3;
+  wire [15:0] when_ = t0 + doff;
+  reg         level = 1'b0;                                                // the pad at that moment
+  always @(posedge clk) if (load) level <= pads0[ln]; else if (now == when_ + 16'd1) level <= pads[ln];
+  reg  as_asked;
+  integer i;
+  always @* begin
+    as_asked = 1'b1;
+    if (`STEP == 1 && op <= 4'd3) begin
+      if ((who_a || who == 2'd2) && !p[0].right) as_asked = 1'b0;
+      if ((who_b || who == 2'd2) && !p[1].right) as_asked = 1'b0;
+      // an edge happens at T, and that is when the pin changes
+      if (op == 4'd1 && !ir1[4] && (who_a ? p[0].at != p[0].k_t : p[1].at != p[1].k_t)) as_asked = 1'b0;
+    end
+    if (`STEP == 1 && ir1[7:6] != 2'd0 && !(op == 4'd1 && ir1[4])) begin   // at an offset, and nobody late
+      if (p[0].k_t != when_) as_asked = 1'b0;
+      if (op == 4'd4 && (who_a ? (ir1[5] ? p[0].k_sa[15] : p[0].k_sa[0]) : (ir1[5] ? p[0].k_sb[15] : p[0].k_sb[0])) != level)
+        as_asked = 1'b0;
+      if (op == 4'd5 && p[0].k_f != (level != ir1[5])) as_asked = 1'b0;
+    end
+  end
 `ifdef SIM
   assign was_late = late != 3'd0;
-  assign bad = cyc == `DONE_BY && (!all || drove || (!was_late && !(same_t && same_sa && same_sb && same_f)));
+  assign bad = cyc == `DONE_BY && (!all || drove || (!was_late && !(same_t && same_sa && same_sb && same_f && as_asked)));
 `else
   always @* if (cyc == `DONE_BY) begin
     if (late == 3'd0) begin
@@ -182,6 +220,7 @@ module lockstep #(parameter MAXD = 6) (
       sa_agrees: assert (same_sa);
       sb_agrees: assert (same_sb);
       f_agrees:  assert (same_f);
+      asked:     assert (as_asked);
     end
     done: assert (all);                                                    // it always finishes
     mute: assert (!drove);                                                 // a monitor never drives
