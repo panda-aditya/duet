@@ -22,3 +22,5 @@ The competition allows AI tools and asks entrants to describe their use.
   lockstep claim and planted bugs. That simulation found a bug the tests had missed: the first byte of a USB packet was not stuffed.
 - 24 Dec 2026, third audit: GPT-6.3 Astra reviewed the frame unit and its programs, about 25 points. Claude traced each through the code, found nearly all
   of them right, redesigned the receiver, and wrote tests for most. The same model then reviewed the redesign: 15 more points, handled the same way.
+- 24 Dec 2026, comparison: at Aditya's request GPT-6.3 Astra compared the layouts and sources of the chip with and without the frame unit. Claude reproduced
+  its three hardware findings and one firmware bug in simulation, each with a test that failed first, then fixed them.

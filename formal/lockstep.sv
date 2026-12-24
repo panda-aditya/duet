@@ -132,7 +132,7 @@ module lockstep #(parameter MAXD = 6) (
         .x_en(en[g]), .ir(cnt == 0 ? ir1 : ir2), .pc(), .running(), .rd_val(), .rs_val(), .bit_o(),
         .alu_y(16'd0), .alu_f(1'b0), .cfg_we(1'b0), .cfg_addr(3'd0), .cfg_wd(16'd0), .cfg_rd(),
         .clr_flags(1'b0), .tx_lost(1'b0), .tx_valid(`STEP == 4 && !sent[1]), .tx_data({1'b0, sent[0], sent[0] ? msg[15:8] : msg[7:0]}),
-        .tx_pop(pop), .tx_whole(!sent[1]), .rx_full(1'b0), .rx_push(put_), .rx_data(got_),
+        .tx_pop(pop), .tx_whole(!sent[1]), .rx_full(1'b0), .rx_tight(1'b0), .rx_push(put_), .rx_data(got_),
         .drv_oe(oe), .drv_val(val), .map(), .flags(), .f_state(), .f_key(key), .f_load(load),
         .f_init({i_o[16*g +: 16], i_x[g], i_lst[g], ROLE, i_od[4*g +: 4], d1, d2, d3, 16'h3210, t0, i_sa, i_sb, i_c, i_f, i_end[g],
                  g == 2 ? 8'd0 : i_pin[8*g +: 8]}));

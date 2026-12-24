@@ -38,8 +38,9 @@ READMEs of 213 repos found on GitHub, then the closest ones read) found other en
 | Parthiv191/JS-ASIC | one owner-labelled program for controller, target or monitor; 29 protocols; FPGA runs; passes precheck at 40 MHz; learning bus fuzzer |
 | Watcher-ux/protoemu-lab-b | one program for A, B or monitor, with proofs that both ends agree; two messages on one wire. It also cites work from 2002 and 2026 |
 
-**What sets Duet apart: the understudy.** A thread that has only listened knows T, the samples and the place in the program as well
-as the parties do. So it can become one of them in the middle of a message, from firmware alone (`clr.B` after `quit.B`):
+**What sets Duet apart: the understudy.** A thread that plays A or B but has quit is silent, and knows T, the samples and the place in the program as well
+as the parties do. So it can take over in the middle of a message, from firmware alone (`clr.B` after `quit.B`). It has to be started as an A or
+a B for that: `clr` doesn't give a thread with the monitor role a part.
 
 - `fw/i2c_understudy_b.duet`: the target dies, and the understudy gives the very acknowledge that went missing. The controller sees no error,
   and no byte is lost or doubled.
@@ -65,7 +66,7 @@ could part unnoticed.
 | Each program agrees with independent Python devices, on the side of A and on the side of B | same |
 | SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
 | CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
-| **USB at low speed (1.5 Mbit/s) and full speed (12 Mbit/s)**, one image as host, device and analyser: enumeration by an outside host and of an outside device, NAK, bad CRCs, timeouts, a bus reset, noise and cut packets. As a device it answers 2 bits after a packet at low speed and 5.2 to 6.0 at full speed, of 6.5 allowed | tests `usb_*` |
+| **USB at low speed (1.5 Mbit/s) and full speed (12 Mbit/s)**, one image as host, device and analyser: the first steps of enumeration (reading the device descriptor and giving an address, not a configuration) by an outside host and of an outside device, NAK, bad CRCs, timeouts, a bus reset, noise and cut packets. As a device it answers 2 bits after a packet at low speed and 5.2 to 6.0 at full speed, of 6.5 allowed | tests `usb_*` |
 | Full speed from a far end 0.25% off speed, low speed 1.5% off | tests `usb_listen_*` |
 | HDLC frames with NRZI, 2% off speed, aborts at seven places | tests `hdlc_*` |
 | An understudy takes over from a target or a controller that dies, at 22 and 47 different moments; without it, the next message is lost after 7 of 22 deaths in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
@@ -151,6 +152,12 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
   both lines high ended a packet well; an abort looked like a bus reset; the gap between two queued HDLC messages looked like a bad frame; parties that
   reached a timeout late got another T. In fw/usb.duet: a bus reset between a token and its data went unreported. Each has a test that fails on the
   hardware before. Not changed, but in docs/isa.md: F is private for a party whose queue overflowed.
+- **Fifth review, 24 Dec**, by the same model, of both chips side by side with the new one's first finished layout. It recommends the new chip once
+  it passes, and the fallback otherwise. Fixed in hardware: a USB device could acknowledge a packet and then have no room for the note that says so (a frame now leaves the
+  queue's last place free); a party that looked for a packet more than 8 bits after T could time out alone, or take a packet the others had given up on, without
+  `LATE`; both lines high inside a packet went unnoticed. In fw/i2c_understudy_a.duet: a repeated START woke the understudy. Tests, all failing before:
+  `usb_ack_means_accepted`, `frame_near_the_deadline`, `frame_with_both_lines_high`, `understudy_after_a_repeated_start`. Left alone: a packet whose last six
+  bits are 1s is taken without the stuffed 0 that should follow; its CRC still has to be right. Claims it called too strong are toned down here, in README.md and in docs/info.md.
 - **Wire capacitance.** The technology LEF gives half of what extraction finds, so the first netlist that routed was
   far too weak (13 ns short in the slow corner). src/config.json now sets the measured value.
 
@@ -178,7 +185,8 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 8. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
 9. Under Icarus 12, IHP's cell models show X on every flop: the `delayed_*` nets of their timing checks stay undriven. It is not the design.
    `test/gates.sh` runs the tests on a copy of the models without those nets. GitHub's own gate-level job uses Icarus 13 and the models as they are.
-10. I2C understudies: a target that dies while it pulls SDA low with the clock high makes a STOP, which nobody can hide; the next message
+10. I2C understudies: the target's can't tell a dead target from one that refuses, and acknowledges for both. The tests kill it in writes: what it held in its
+    own registers is lost, unless the understudy's host has a copy. A target that dies while it pulls SDA low with the clock high makes a STOP, which nobody can hide; the next message
     works. The image for a controller serves the understudy and monitors only. Either may be `LATE` when a device dies within a few clocks
     of making an edge.
 11. No FPGA run. Nothing measured on hardware.

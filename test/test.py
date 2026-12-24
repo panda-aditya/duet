@@ -1191,7 +1191,7 @@ async def controller_dies(b, dies, understudy, rnd, message):
     real = I2cTarget(0, 1, 0x42); real.mem = [rnd.choice((0, 0xA5, 0xFF, 0x10)) for _ in range(256)]
     start = b.n + 1500
     edge = LastEdge(0, start + dies)
-    b.devices[:] = [real, Mortal(I2cController(0, 1, 45, [message], start), start + dies), edge]
+    b.devices[:] = [real, Mortal(I2cController(0, 1, 45, message if isinstance(message, list) else [message], start), start + dies), edge]
     await b.run(0, A if understudy else MONITOR, [0, 1], (40, 80, 2000), k=0x84, od=3)
     await b.clocks(1500 + dies + 2000 + 2600)
     stuck = int(b.dut.pads.value) & 3 != 3
@@ -1220,6 +1220,14 @@ async def understudy_for_a_writing_controller(dut):
     b = await bench(dut); await b.load("i2c_understudy_a"); rnd = random.Random(4)
     for d in [*range(150, 8600, 797), 1650, 1690, 3270, 3310, 4890, 4930]:       # the last six: in an acknowledge
         assert await controller_dies(b, d, True, rnd, I2C_WRITE) == (False, True), d
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def understudy_after_a_repeated_start(dut):
+    """The usual register read: a write, a repeated START, a read. The understudy stays silent across it, and steps in after it."""
+    b = await bench(dut); await b.load("i2c_understudy_a"); rnd = random.Random(5)
+    for d in [*range(1700, 11000, 797), 40000]:                  # the last: a controller that lives
+        assert await controller_dies(b, d, True, rnd, [(0x84, [0x20]), (0x85, 3)]) == (False, True), d
 
 
 @cocotb.test(timeout_time=20, timeout_unit="ms")
@@ -1476,6 +1484,35 @@ async def frame_ends_only_as_it_should(dut):
         s = (await b.read(STATUS, 1, 2))[0]; got = []; await drain(b, 2, got)
         assert not s & RUN and bool(s & FAULT) == bool(bad) and got[-1] & 255 == 1 + reset, (name, hex(s), got)
         await b.write(STATUS, [0], 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_with_both_lines_high(dut):
+    """Both lines of a pair high for a bit, anywhere in the packet, makes it a bad one, also if the bits come out right."""
+    b = await bench(dut); dut.pull_down.value = 2; bit = 5; ack = [0, 1, 0, 0, 1, 0, 1, 1]
+    await b.asm("frame.B d +d2 nrzi pair\n bnf x\n fault\nx: halt")
+    for wrong in (None, *range(8, 16)):
+        await b.run(2, MONITOR, [1, 0], (1, bit, 1)); steps = pair_bits(ack, bit, [(2 * bit, (0, 0)), (bit, (1, 0))])
+        if wrong is not None: steps[wrong] = (bit, (1, 1))
+        b.devices[:] = [Wave((0, 1), b.n + 80, steps)]; await b.clocks(400); s = (await b.read(STATUS, 1, 2))[0]
+        assert s & (RUN | FAULT) == (0 if wrong is None else FAULT), (wrong, hex(s)); await b.write(STATUS, [0], 2)
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def frame_near_the_deadline(dut):
+    """A packet that begins at any time from 2 bits after T, as USB has it, until after the deadline. Whoever first looks within 8 bits after T gets the same F
+    and T as the others; whoever looks later is LATE."""
+    b = await bench(dut); bit = 20; dut.pull_down.value = 2; limit = 9 * bit; good = set()
+    wave = pair_bits([0, 1, 0, 0, 1, 0, 1, 1], bit, [(2 * bit, (0, 0)), (bit, (1, 0))])
+    await b.asm("edge.A q 0\n mov c k\nw: djnz w\n frame.A d +d2 nrzi pair to\n bnf x\n fault\nx: mov sa t\n push.A sa\n halt")
+    for at in range(2 * bit, limit + 60, 7):
+        for t, role, k in ((1, B, 1), (2, B, 17), (3, MONITOR, 34), (0, MONITOR, 45)): await b.run(t, role, [1, 0, 2], (limit, bit, 1), k=k)
+        await b.clocks(20); b.devices[:] = [Wave((2,), b.n + 50, [(600, (0,))]), Wave((0, 1), b.n + 50 + at, wave)]; await b.clocks(900); r = []
+        for t in (1, 2, 3, 0):
+            s = (await b.read(STATUS, 1, t))[0]; got = []; await drain(b, t, got)
+            assert not s & RUN; r.append((s & LATE, s & FAULT, got[-1] & 255)); await b.write(STATUS, [0], t)
+        assert r[0] == r[1] == r[2] and not r[0][0] and r[3][0], (at, r); good.add(not r[0][1])
+    assert good == {True, False}                                 # some came in time, some too late
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
@@ -1769,6 +1806,29 @@ async def usb_data_without_room(dut):
             for _ in range(3): await drain(b, 1, got)
             assert frames(got)[-1 if ok else 0] == (second if ok else first) + [OUT], got
             assert bool((await b.read(STATUS, 1, 1))[0] & OVF) != ok; await b.write(STATUS, [0], 1)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_ack_means_accepted(dut):
+    """Whatever is left in the receive queue: Duet acknowledges a packet if, and only if, its host also gets the note that it did."""
+    b = await bench(dut); await b.load("usb"); dut.pull_down.value = 2; bit = 5; seen = []
+    host = UsbWire(0, 1, bit); b.devices.append(host); data = usb_data(DATA0, list(range(8)))
+
+    async def out():
+        for p in (usb_token(OUT, 5, 2), data):
+            n = len(host.packets); host.send(p)
+            while len(host.packets) == n: await b.clocks(2)
+            await b.clocks(3 * bit if p is not data else 40 * bit)
+        return host.packets[-1] == [ACK]
+    for left in range(1, 9):
+        await b.run(1, B, [0, 1], (16 * bit, bit, 1), k=usb_key(5, 2)); await b.clocks(60)
+        assert await out(); assert len(await b.read(RX, 12 - left, 1)) == 12 - left      # the first packet and its note: 12 words
+        acked = await out(); got = []
+        for _ in range(3): await drain(b, 1, got)
+        noted = len(got) == left + 12 and got[-1] == OUT; seen.append(acked)
+        s = (await b.read(STATUS, 1, 1))[0]; await b.write(STATUS, [0], 1)
+        assert acked == noted == (not s & OVF), (left, acked, hex(s), got)
+    assert seen == [True] * 4 + [False] * 4, seen
 
 
 async def usb_host(dut, bit, naks):

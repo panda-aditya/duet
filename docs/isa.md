@@ -81,16 +81,16 @@ receiver takes its timing afresh from every change of the line. **All parties re
 With `msg` the sender takes one message from its queue, once all of it is there or the queue is full. With `nb` too it
 does not wait: if there is none, it sends the high byte of `o` alone. Without `msg` it always sends just that byte. A message whose
 last word is tagged restart is chained to the next one: they count as there only together. A sender whose queue runs dry inside a frame
-is `LATE`. With `to`, F=1 if nothing has begun `d1` after T; a sender that starts later than that is `LATE`.
+is `LATE`. With `to`, F=1 if nothing has begun `d1` after T; a sender that starts later than that is `LATE`. `d1` must be at least 9 bits.
 
 Every byte goes to the hosts of the others as it comes, the first of a frame marked. `quiet` (only with `pair`) leaves out
 the other party's host, not a monitor's. Afterwards, for every party:
 
 - T is the moment the pair went idle, or the time of a sample inside the closing flag;
-- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), a pair that did not go idle after both lines were
-  low, a first byte that is no PID, or timed out (T is then the deadline). A sender also gets it if it does not hear its own frame end.
-  Then `x`, `sa` and `sb` are 0. F is private in one case: a party that listens and finds its receive queue full gets F and `OVF`, so that it
-  does not acknowledge what its host never got;
+- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), both lines of a pair high, a pair that did not go idle
+  after both lines were low, a first byte that is no PID, or timed out (T is then the deadline). A sender also gets it if it does not hear its own frame end.
+  Then `x`, `sa` and `sb` are 0. F is private in one case: a party that listens and finds no room in its receive queue gets F and `OVF`, so that it
+  does not acknowledge what its host never got. A frame leaves the queue's last place free: what the program pushes about a frame it has accepted always fits;
 - `sb` holds the first byte of this frame, and above it that of the frame before; `sa` the last 16 bits;
 - `x` is a CRC with polynomial `y`, bits reversed, that started from all 1s. With `pair` it leaves out the first byte. A good
   frame leaves a constant;
@@ -100,7 +100,8 @@ What is no frame at all does not end the instruction: a spike, both lines low fo
 less than a byte between them. It goes on looking, until the timeout if there is one. A pair held low, or a line that changes faster than the
 bits do, holds the instruction all the same. With `to`, `d1` and two bits together must stay under 16384 clocks.
 
-Whoever starts to listen in the middle of a pair's sync still gets the frame, up to 8 bits after T; later it is `LATE`. The next USB packet may
+Whoever starts to listen in the middle of a pair's sync still gets the frame, up to 8 bits after T. Whoever comes later is `LATE` with `to`, and without
+it if the line is low just then. With `flag`, nothing notices a party that looks only after an opening flag has begun: it misses that frame. The next USB packet may
 come 2 bits after the last, so at 5 clocks per bit there is time for 9 instructions, the next `frame` included.
 Two frames may share one flag. The unit keeps listening after a closing flag, so the program has 6 bits to reach the next `frame` on the same
 line; no other timed instruction may come between. If it takes longer and data has come, that frame is lost and the party is `LATE`.
