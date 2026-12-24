@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
       };
       if (STEP == 1) {
         op = OP; who = var % 3; pick(var / 3);
-        if (op != 5 && who == 2) continue;
+        if (who == 2 && (op == 1 || op == 4)) continue;
         a1 = who << 10 | ln << 8 | off << 6 | v << 5 | (op == 1 ? (rnd() & 1) << 4 : op == 5 ? 0 : (rnd() & 7) << 2);
         if (op == 1) idle(who, ln, !v);
       } else if (STEP == 2) {

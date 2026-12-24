@@ -128,7 +128,7 @@ module duet_core (
         .rd_val(rds[i*16 +: 16]), .rs_val(rss[i*16 +: 16]), .bit_o(bits[i]),
         .alu_y(y), .alu_f(alu_f),
         .cfg_we(cfg_we && sel), .cfg_addr(cfg_addr), .cfg_wd(wd), .cfg_rd(cfg_rds[i*16 +: 16]),
-        .clr_flags(clr_we && sel),
+        .clr_flags(clr_we && sel), .tx_lost(tx_we && sel && txf_full && !txpop),
         .tx_valid(txv), .tx_data(txq), .tx_pop(txpop),
         .rx_full(rxfull), .rx_push(rxpush), .rx_data(rxd),
         .drv_oe(oe_f[i*4 +: 4]), .drv_val(val_f[i*4 +: 4]), .map(maps[i*16 +: 16]), .flags(fl));
@@ -170,9 +170,9 @@ module duet_core (
         end
     bidir_oe  = lo[7:0] | hi[7:0];
     bidir_out = ~lo[7:0] & hi[7:0];
-    aux_out   = ~lo[10:8] & hi[10:8];
+    aux_out   = ~lo[10:8];                 // these cannot float: released is high, as with a pull-up
   end
-  wire _unused = &{lo[15:11], hi[15:11], 1'b0};
+  wire _unused = &{lo[15:11], hi[15:8], 1'b0};
 endmodule
 
 // Small FIFO, 2**AW entries.
@@ -199,7 +199,7 @@ module duet_fifo #(parameter W = 8, parameter AW = 2) (
   assign valid = level != 0;
   assign full  = level[AW];
   assign q = m[rp];
-  wire do_push = push && !full, do_pop = pop && valid;
+  wire do_pop = pop && valid, do_push = push && (!full || do_pop);
   always @(posedge clk) if (do_push) m[wp] <= d;
   always @(posedge clk)
     if (!rst_n) begin wp <= 0; rp <= 0; level <= 0; end

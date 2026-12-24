@@ -36,6 +36,7 @@ module duet_thread (
     input  wire [15:0] cfg_wd,
     output reg  [15:0] cfg_rd,
     input  wire        clr_flags,
+    input  wire        tx_lost,       // the host wrote to a full queue
     // FIFOs. TX word: {restart, last, byte}; RX word: {stream, byte}
     input  wire        tx_valid,
     input  wire [9:0]  tx_data,
@@ -66,6 +67,7 @@ module duet_thread (
   reg [15:0] t, o, sa, sb, c, x, y;
   reg f, b, lst, rs, ended, synced, muted;
   reg fault, late, ovf;
+  reg far, old;              // T is over 1024 clocks ahead; T is older than it says
   assign bit_o = b;
 
   // ---- event unit state -----------------------------------------------------
@@ -93,34 +95,38 @@ module duet_thread (
   wire [3:0] op   = ir[15:12];
   wire       is_burst = (op == 4'd8) || (op == 4'd11);
   wire [1:0] act  = is_burst ? {1'b0, ir[10]} : ir[11:10];
-  wire       acts = !muted && (act == 2'd2 || act == role);
+  // A party that has quit is a monitor: it takes part in what everyone does, and never drives or pulls.
+  wire       acts  = act == 2'd2 || (act == role && !muted);
+  wire       talks = !muted && !role[1];                      // A or B, still taking part
+  wire       mine  = acts && talks;                           // for pins and queues
 
   // Selected with plain wires: a function that reads module signals is not
   // re-evaluated when those signals change.
   wire [63:0] dv     = {d3, d2, d1, 16'd0};
   wire [15:0] t_next = t + dv[{ir[7:6], 4'd0} +: 16];
   wire [15:0] age    = now - t;           // > 0: T is in the past
-  wire        go     = x_en && run && !busy;
+  // The horizon: an offset of up to 31743 clocks on a T at most 1024 ahead stays within the signed
+  // comparisons below. A thread that has run further ahead of the clock than that waits.
+  wire        go     = x_en && run && !busy && !far;
 
   // PULL waits for the host unless it is non-blocking or the frame has ended
   wire is_pull = (op == 4'd7) && !ir[9];
   wire is_push = (op == 4'd7) &&  ir[9];
-  wire pull_stall = is_pull && acts && !lst && !tx_valid && !ir[7];
+  wire pull_stall = is_pull && mine && !lst && !tx_valid && !ir[7];
   wire ex = go && !pull_stall;
 
   // A burst moves bytes to and from the queues itself. The thread is busy then, so the
   // instruction slot and the burst never want a queue in the same cycle.
-  wire   talks   = !muted && !role[1];                        // A or B, still taking part
   wire   bpull   = busy && bst && need && talks;
   wire   bpusha  = busy && bst && pusha;
   wire   bpushb  = busy && bst && pushb && !pusha;
-  assign tx_pop  = (ex && is_pull && acts && !lst && tx_valid) || (bpull && !lst && tx_valid);
+  assign tx_pop  = (ex && is_pull && mine && !lst && tx_valid) || (bpull && !lst && tx_valid);
   wire   deliver = (ex && is_push && !muted && (act != role))
                 || (bpusha && !muted && role != 2'd0) || (bpushb && !muted && role != 2'd1);
   assign rx_push = deliver && !rx_full;
   wire        s_b   = busy ? bpushb : act[0];
   wire [15:0] s_sel = s_b ? sb : sa;
-  assign rx_data = {s_b, (!busy && ir[8]) ? s_sel[15:8] : s_sel[7:0]};
+  assign rx_data = {s_b, (busy ? lsb : ir[8]) ? s_sel[15:8] : s_sel[7:0]};
 
   always @* begin
     case (ir[6:4])
@@ -212,13 +218,19 @@ module duet_thread (
       run <= 0; role <= 0; od <= 0; d1 <= 0; d2 <= 0; d3 <= 0; k <= 0; map <= 16'h3210;
       pc <= 0; t <= 0; o <= 0; sa <= 0; sb <= 0; c <= 0; x <= 0; y <= 0;
       f <= 0; b <= 0; lst <= 0; rs <= 0; ended <= 0; synced <= 0; muted <= 0;
-      fault <= 0; late <= 0; ovf <= 0;
+      fault <= 0; late <= 0; ovf <= 0; far <= 0; old <= 0;
       busy <= 0; fresh <= 0; armed <= 0; kind <= 0; tgt <= 0; ln <= 0; ln2 <= 0; tosel <= 0;
       v <= 0; v2 <= 0; tog <= 0; rel <= 0; wired <= 0; hard <= 0; chk <= 0; lsb <= 0; strm <= 0;
       drv_oe <= 0; drv_val <= 0;
     end else begin
-      // T never lags by more than 2^14 clocks, so signed comparison stays valid
-      if (age[15:14] == 2'b01) t <= t + 16'd1;
+      // new errors win over a clear in the same cycle
+      if (clr_flags) begin fault <= 0; late <= 0; ovf <= 0; end
+      if (tx_lost) ovf <= 1'b1;
+
+      // T never lags by more than 2^14 clocks, so signed comparison stays valid. A deadline counted from a T
+      // that was moved for this may have passed unnoticed: `old` makes it LATE.
+      if (age[15:14] == 2'b01) begin t <= t + 16'd1; old <= 1'b1; end
+      far <= age[15] && !(&age[14:10]);
 
       // ---------------- event unit: every clock ----------------
       if (busy) begin
@@ -227,12 +239,12 @@ module duet_thread (
         if (bst) begin
           smp <= {smp[1:0], btake && bclk};
           if (bgo) begin
-            t <= bclk ? now : t; tgt <= now + bdt; phase <= 1'b0;
+            t <= bclk ? now : t; tgt <= now + bdt; phase <= 1'b0; if (bclk) old <= 1'b0;
             bs <= bstop ? B_DRAIN : B_RUN;
             if (!bclk && lck == blead) late <= 1'b1;         // the clock has started without us
-          end
+          end else if (bs == B_START && due) tgt <= now;     // waiting for data, however long: stay due
           if (bedge) begin
-            t <= bclk ? now : nowl; tgt <= tgt + bdt; phase <= !phase;
+            t <= bclk ? now : nowl; tgt <= tgt + bdt; phase <= !phase; old <= 1'b0;
             if (bclk) begin drv_val[ln] <= level; drv_oe[ln] <= !(od[ln] && level); end
             if (phase) nd <= bfin ? 4'd7 : nd - 4'd1;
             if (bfin) begin
@@ -265,19 +277,20 @@ module duet_thread (
             busy <= 1'b0; bst <= 1'b0; if (bstm) f <= 1'b1;
           end
           if (bquit) begin                                   // the end line rose
-            busy <= 1'b0; bst <= 1'b0; f <= 1'b1; synced <= 1'b1; t <= nowl;
+            busy <= 1'b0; bst <= 1'b0; f <= 1'b1; synced <= 1'b1; t <= nowl; old <= 1'b0;
+            if (talks) drv_oe[bln] <= 1'b0;                  // another target may be next
             if (ns != 4'd7) fault <= 1'b1;                   // in the middle of a byte
           end
         end else case (kind)
           K_DRIVE: if (due) begin
             drv_val[ln] <= v;
             drv_oe[ln]  <= !rel && !(od[ln] && v);
-            if (fresh && hard && d_now != 0) late <= 1'b1;
-            if (chk) t <= now;      // an edge: T is when it really happened, as the others see it
+            if (hard && (old || (fresh && d_now != 0))) late <= 1'b1;
+            if (chk) begin t <= now; old <= 1'b0; end      // an edge: T is when it really happened, as the others see it
             if (wired) kind <= K_WAIT; else busy <= 1'b0;
           end
           K_SAMPLE: if (duel) begin
-            if (fresh && hard && d_nowl != 0) late <= 1'b1;
+            if (hard && (old || (fresh && d_nowl != 0))) late <= 1'b1;
             if (chk) f <= (l1 != v);
             else begin
               b <= l1;
@@ -287,14 +300,14 @@ module duet_thread (
             busy <= 1'b0;
           end
           K_WAIT: if (hit1) begin
-            t <= nowl; busy <= 1'b0;
+            t <= nowl; busy <= 1'b0; old <= 1'b0;
             if (tosel != 0) f <= 1'b0;
             if (missed) late <= 1'b1;
           end else if (tmo) begin
-            t <= nowl; busy <= 1'b0; f <= 1'b1;
+            t <= nowl; busy <= 1'b0; old <= 1'b0; f <= 1'b1;
           end
           default: if (hit1 || hit2) begin          // K_OFFER
-            t <= nowl; busy <= 1'b0; synced <= 1'b1; f <= !hit1;
+            t <= nowl; busy <= 1'b0; old <= 1'b0; synced <= 1'b1; f <= !hit1;
             if (missed) late <= 1'b1;
           end
         endcase
@@ -310,15 +323,15 @@ module duet_thread (
           4'd0: case (ir[7:4])
             4'd1: begin run <= 1'b0; drv_oe <= 4'd0; end                       // HALT
             4'd2: if (acts && (age[15] ? (age[14:0] > 15'h7FF7) : 1'b1))       // ANC
-                    t <= now + 16'd8;
+                    begin t <= now + 16'd8; old <= 1'b0; end
             4'd3: if (act == 2'd2 || act == role) begin                        // CLR
                     lst <= 0; rs <= 0; ended <= 0; muted <= 0; synced <= 0; end
             4'd4: if (acts) fault <= 1'b1;                                     // FAULT
-            4'd5: if (acts && f) muted <= 1'b1;                                // QUIT
+            4'd5: if (acts && f) begin muted <= 1'b1; drv_oe <= 4'd0; end      // QUIT
             default: ;
           endcase
           4'd1: begin                                                          // EDGE
-            if (acts) begin
+            if (mine) begin
               t <= t_next; busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0;
               kind <= K_DRIVE; wired <= ir[4]; chk <= 1'b1;
             end else if (synced) synced <= 1'b0;
@@ -329,11 +342,11 @@ module duet_thread (
           end
           4'd2: begin                                                          // SET / REL
             t <= t_next; rel <= ir[4];
-            if (acts) begin busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_DRIVE; end
+            if (mine) begin busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_DRIVE; end
           end
           4'd3: begin                                                          // PUT
             t <= t_next; v <= put_bit;
-            if (acts) begin
+            if (mine) begin
               busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_DRIVE;
               if (ir[4:3] == 0) o <= ir[5] ? {1'b0, o[15:1]} : {o[14:0], 1'b0};
             end
@@ -343,14 +356,15 @@ module duet_thread (
             busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_SAMPLE;
           end
           4'd6: begin                                                          // OFFER
-            if (acts) f <= ended;
+            if (mine) f <= ended;
             else begin
               busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_OFFER; tgt <= t;
               ln2 <= ir[7:6]; v2 <= ir[4]; tog <= ir[3];
             end
           end
           4'd7: begin
-            if (is_pull && acts) begin                                         // PULL
+            if (is_pull && mine) begin                                         // PULL
+              if (ir[7]) f <= !lst && !tx_valid;                               // nb: was there nothing?
               if (lst) begin ended <= 1'b1; o <= {16{rs}}; end
               else if (tx_valid) begin
                 o <= {tx_data[7:0], tx_data[7:0]}; lst <= tx_data[8]; rs <= tx_data[9];
@@ -362,7 +376,7 @@ module duet_thread (
             if (ir[9:7] == 3'd5 || ir[9:7] == 3'd6) f <= acts && alu_f;
             else if (acts) case (ir[6:4])
               3'd0: o <= alu_y; 3'd1: sa <= alu_y; 3'd2: sb <= alu_y; 3'd3: c <= alu_y;
-              3'd4: x <= alu_y; 3'd5: y <= alu_y; 3'd6: k <= alu_y; default: t <= alu_y;
+              3'd4: x <= alu_y; 3'd5: y <= alu_y; 3'd6: k <= alu_y; default: begin t <= alu_y; old <= 1'b0; end
             endcase
           end
           4'd10: case (ir[11:9])                                               // LDI
@@ -373,7 +387,7 @@ module duet_thread (
               3'd4: x  <= ir[8] ? {ir[7:0], x[7:0]}  : {8'd0, ir[7:0]};
               3'd5: y  <= ir[8] ? {ir[7:0], y[7:0]}  : {8'd0, ir[7:0]};
               3'd6: k  <= ir[8] ? {ir[7:0], k[7:0]}  : {8'd0, ir[7:0]};
-              default: t <= ir[8] ? {ir[7:0], t[7:0]} : {8'd0, ir[7:0]};
+              default: begin t <= ir[8] ? {ir[7:0], t[7:0]} : {8'd0, ir[7:0]}; old <= 1'b0; end
             endcase
           4'd12, 4'd13, 4'd14, 4'd15: begin                                    // branches
             if (ir[13:10] == 4'd5) c <= c - 16'd1;
@@ -391,11 +405,10 @@ module duet_thread (
       end
 
       // ---------------- host ----------------
-      if (clr_flags) begin fault <= 0; late <= 0; ovf <= 0; end
       if (cfg_we) case (cfg_addr)
         3'd0: begin
           run <= cfg_wd[0]; role <= cfg_wd[2:1]; od <= cfg_wd[7:4];
-          busy <= 0; bst <= 0; drv_oe <= 0; t <= now;
+          busy <= 0; bst <= 0; drv_oe <= 0; t <= now; far <= 0; old <= 0;
           f <= 0; lst <= 0; rs <= 0; ended <= 0; synced <= 0; muted <= 0;
         end
         3'd1: pc  <= cfg_wd[9:0];
@@ -409,7 +422,7 @@ module duet_thread (
 `ifdef FORMAL
       if (f_load) begin
         {role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
-        run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0;
+        run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0; far <= 1'b0; old <= 1'b0;
       end
 `endif
     end
@@ -418,7 +431,7 @@ module duet_thread (
 `ifdef FORMAL
   // every register in this module, for the proofs in formal/
   assign f_state = {run, role, od, d1, d2, d3, k, map, pc, t, o, sa, sb, c, x, y,
-      f, b, lst, rs, ended, synced, muted, fault, late, ovf,
+      f, b, lst, rs, ended, synced, muted, fault, late, ovf, far, old,
       busy, fresh, armed, kind, tgt, ln, ln2, tosel, v, v2, tog, rel, wired, hard, chk, lsb, strm,
       bst, bstm, bcpha, blead, bclk, bs, bda, bdb, bdt, phase, need, pusha, pushb, nd, ns, smp,
       drv_oe, drv_val};

@@ -20,23 +20,31 @@ PY
   cd "$d/formal" && timeout "${LIMIT:-300}" sby -f "$proof.sby" "$task" > log 2>&1
   why=$(grep -aoE 'failed assertion [^ ]+|Assert failed in [^ ]+: [^ ]+' log | head -1)
   if grep -aq 'DONE (FAIL' log; then echo "caught   $name  ($proof $task${why:+; $why})"
-  elif grep -aq 'DONE (UNKNOWN' log; then echo "caught   $name  ($proof $task; no longer provable)"
   else echo "MISSED   $name  ($proof $task: $(grep -ao 'DONE (.*' log || echo 'no answer in time'))"; fi
 }
 export -f one
-grep -E "^[^|]*(${2:-.})" << 'LIST' | xargs -P"${1:-2}" -d '\n' -I{} bash -c 'one "$1"' _ {}
-wrong_slot|duet_core.v|.x_en(live[1] && xslot == i)|.x_en(live[1] && (i == 0 ? xslot <= 1 : xslot == i))|isolation|prove
-shared_flags|duet_core.v|.clr_flags(clr_we && sel)|.clr_flags(clr_we)|isolation|prove
-shared_queue|duet_core.v|.push(tx_we && sel)|.push(tx_we)|isolation|prove
+[ -d "$OUT" ] || mkdir -p "$OUT"
+list() { cat << 'LIST'
+wrong_slot|duet_core.v|.x_en(live[1] && xslot == i)|.x_en(live[1] && (i == 0 ? xslot <= 1 : xslot == i))|isolation|bmc
+shared_flags|duet_core.v|.clr_flags(clr_we && sel)|.clr_flags(clr_we)|isolation|bmc
+shared_queue|duet_core.v|.push(tx_we && sel)|.push(tx_we)|isolation|bmc
 missed_edge_silent|duet_thread.v|if (missed) late <= 1'b1;\n          end else if (tmo)|end else if (tmo)|lockstep|edge_a|-DCASE_T=38 -DCASE_AT=0
-edge_keeps_planned_time|duet_thread.v|if (chk) t <= now;      // an edge|if (1'b0) t <= now;      // an edge|lockstep|edge_a|-DCASE_T=30 -DCASE_AT=2
-late_sample_silent|duet_thread.v|if (fresh && hard && d_nowl != 0) late <= 1'b1;|if (1'b0) late <= 1'b1;|sim|get
+edge_keeps_planned_time|duet_thread.v|if (chk) begin t <= now; old|if (1'b0) begin t <= now; old|lockstep|edge_a|-DCASE_T=30 -DCASE_AT=2
+late_sample_silent|duet_thread.v|(fresh && d_nowl != 0)|(fresh && 1'b0)|sim|get
 input_delay_forgotten|duet_thread.v|K_WAIT: if (hit1) begin\n            t <= nowl;|K_WAIT: if (hit1) begin t <= now;|lockstep|edge_a|-DCASE_T=41 -DCASE_AT=0
 observer_skips_offset|duet_thread.v|t <= t_next; v <= put_bit;|t <= acts ? t_next : t; v <= put_bit;|lockstep|put_a
-monitor_drives|duet_thread.v|t <= t_next; rel <= ir[4];\n            if (acts)|t <= t_next; rel <= ir[4]; if (acts + role[1])|lockstep|set_a
+monitor_drives|duet_thread.v|t <= t_next; rel <= ir[4];\n            if (mine)|t <= t_next; rel <= ir[4]; if (mine + role[1])|lockstep|set_a
 burst_starts_late_silent|duet_thread.v|if (!bclk && lck == blead) late <= 1'b1;|if (1'b0) late <= 1'b1;|sim|burst
 burst_forgets_input_delay|duet_thread.v|t <= bclk ? now : nowl; tgt|t <= now; tgt|sim|burst
-offer_missed_silent|duet_thread.v|t <= nowl; busy <= 1'b0; synced <= 1'b1; f <= !hit1;\n            if (missed) late <= 1'b1;|t <= nowl; busy <= 1'b0; synced <= 1'b1; f <= !hit1;|sim|offer
+offer_missed_silent|duet_thread.v|t <= nowl; busy <= 1'b0; old <= 1'b0; synced <= 1'b1; f <= !hit1;\n            if (missed) late <= 1'b1;|t <= nowl; busy <= 1'b0; old <= 1'b0; synced <= 1'b1; f <= !hit1;|sim|offer
+wrong_level|duet_thread.v|drv_val[ln] <= v;|drv_val[ln] <= !v;|sim|set
+samples_a_clock_late|duet_thread.v|d_nowl = nowl - tgt;|d_nowl = nowl - tgt - 16'd1;|sim|get
+monitor_drives_for_all|duet_thread.v|mine  = acts && talks;|mine  = acts;|sim|set
 offer_waits_twice|duet_thread.v|end else if (synced) synced <= 1'b0;|end else if (1'b0) synced <= 1'b0;|sim|offer
 LIST
-echo "copies and logs: $OUT"
+}
+# Only a counterexample or a wrong simulation counts as caught.
+list | grep -E "^[^|]*(${2:-.})" > "$OUT/list"
+xargs -P"${1:-2}" -d '\n' -I{} bash -c 'one "$1"' _ {} < "$OUT/list" | tee "$OUT/results"
+n=$(grep -c '^caught' "$OUT/results"); all=$(wc -l < "$OUT/list")
+echo "$n of $all planted bugs caught; copies and logs: $OUT"; [ "$n" = "$all" ]

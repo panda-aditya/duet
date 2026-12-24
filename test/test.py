@@ -73,6 +73,10 @@ class Bench:
         await self.write(PROG, words, addr=origin)
         return words
 
+    async def asm(self, text, origin=0):
+        """Load a program written in a test. It may break rules that the assembler checks."""
+        await self.write(PROG, assemble(".line ck 0\n.line d 1\n.line q 2\n" + text, origin, shared=False)[0], addr=origin)
+
     async def run(self, t, role, pins, d=(0, 0, 0), k=0, od=0, pc=0):
         await self.write(CFG, [0], t, CTRL)       # stop it first, or it runs on from the new pc at once
         await self.write(CFG, [pc, pinmap(*pins), *d, k], t, PC)
@@ -160,6 +164,16 @@ async def uart_from_outside(dut):
     b.devices += [Uart(0, UART_BIT * 0.97, data), Uart(1, UART_BIT * 1.03, data)]
     for t in (0, 1): assert await b.recv(t, 3) == [(0, x) for x in data]
     await b.clean(0, 1)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def uart_glitch(dut):
+    """A low pulse shorter than half a bit is not a byte."""
+    b = await bench(dut); await b.load("uart"); await b.run(0, B, [0], UART_D); await b.clocks(40)
+    dut.ext_oe.value = 1; await b.clocks(100); dut.ext_oe.value = 0; await b.clocks(8000)
+    assert (await b.read(RX, 1, 0))[0] >> 15 == 0
+    b.devices.append(Uart(0, UART_BIT, [0x5A])); assert await b.recv(0, 1) == [(0, 0x5A)]
+    await b.clean(0)
 
 
 @cocotb.test(timeout_time=4, timeout_unit="ms")
@@ -252,6 +266,29 @@ async def i2c_target(dut):
     assert got == [(0, x) for x in (0xA0, 0x10, 0xDE, 0xA1, 0xA0, 0x99)], got
     await b.clocks(400)
     assert dev.done and dev.got == [0x3C, 0x81, 0xF7] and dev.acks == [1, 1, 1, 1, 0, 1, 1], (dev.got, dev.acks)
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_target_waits_for_its_host(dut):
+    """The queue is empty when the target is read. It stretches the clock until there is data, and isn't late."""
+    b = await bench(dut); await b.load("i2c")
+    await b.run(0, B, [0, 1], I2C_D, k=0x50 << 1, od=3)
+    dev = I2cController(0, 1, 38, [(0xA1, 3)], b.n + 200); b.devices.append(dev)
+    for i, w in enumerate((0x3C, 0x81, 0xF7)): await b.clocks(5000 + i); await b.write(TX, [w], 0)
+    await b.clocks(3000)
+    assert dev.done and dev.got == [0x3C, 0x81, 0xF7], dev.got
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_start_within_address(dut):
+    """A controller breaks off after four address bits and starts again."""
+    b = await bench(dut); await b.load("i2c")
+    await b.run(0, B, [0, 1], I2C_D, k=0x50 << 1, od=3)
+    dev = I2cController(0, 1, 38, [(0xA0, [0x77])], b.n + 200, false_start=4); b.devices.append(dev)
+    assert await b.recv(0, 2) == [(0, 0xA0), (0, 0x77)]
+    await b.clocks(400); assert dev.done and dev.acks == [1, 1]
     await b.clean(0)
 
 
@@ -425,6 +462,112 @@ async def isolation(dut):
     assert traces[0] == traces[1] and len(traces[0]) > 8
 
 
+# ---- corners of the hardware --------------------------------------------------------------------
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def only_a_and_b_drive(dut):
+    """A monitor keeps its hands off the pins even where an instruction says "all"; so does a party that quit."""
+    b = await bench(dut); rec = Recorder(2); b.devices.append(rec)
+    await b.write(PROG, [0x2900, 0xC001])                         # set d 0 for everyone (the assembler refuses it); loop
+    await b.run(0, MONITOR, [0, 1]); await b.clocks(100)
+    assert int(dut.pads.value) >> 1 & 1
+    await b.asm("set.B d 0\n ldi x 1\n ldi y 0\n cmp.B x y\n quit.B\n l: jmp l")
+    await b.run(0, B, [0, 1]); await b.clocks(400)
+    assert [v for _, v in rec.ev][-2:] == [0, 2], rec.ev         # down, and up again
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def quitters_keep_counting(dut):
+    """What everyone computes, a party that has quit computes too, so it takes the same branches."""
+    b = await bench(dut)
+    await b.asm("ldi x 1\n ldi y 0\n cmp.B x y\n quit.B\n ldi c 5\n add c x\n ldi y 5\n cmp c y\n bf ok\n bad: jmp bad\n ok: halt")
+    for t, role in ((0, A), (1, B), (2, MONITOR)):
+        await b.run(t, role, [0, 1]); await b.clocks(200)
+        assert not (await b.read(STATUS, 1, t))[0] & RUN, t
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def longest_offsets(dut):
+    """31743 clocks from a T that is already ahead; and an observer that skips three such steps in a row."""
+    b = await bench(dut); rec = Recorder(1); b.devices.append(rec)
+    await b.asm("set.A ck 1\n set.A d 0\n anc.A\n edge.A ck 0 +d2\n edge.A ck 1 +d1\n set.A d 1 +d1\n set.A d 0 +d1\n"
+                " set.A d 1 +d1\n get.A d +d2\n anc.A\n edge.A ck 0 +d1\n push.A\n halt")
+    await b.run(1, B, [0, 1], (31743, 40, 0)); await b.run(0, A, [0, 1], (31743, 40, 0))
+    assert await b.recv(1, 1, limit=900) == [(0, 1)]
+    t = [n for n, _ in rec.ev]
+    assert t[2] - t[1] == 31743 and 31743 < t[3] - t[2] - 3 * 31743 - 40 < 31743 + 40, rec.ev
+    await b.clean(0, 1)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def forgotten_deadline_is_late(dut):
+    """18000 clocks after a T from 20000 clocks ago: far too late, although T itself follows the clock by then."""
+    b = await bench(dut)
+    await b.asm("edge.A ck 1\n pull.A\n set.A d 0 +d1\n halt")
+    await b.run(0, A, [0, 1], (18000, 0, 0)); await b.clocks(21000)
+    await b.write(TX, [1], 0); await b.clocks(25000)
+    assert (await b.read(STATUS, 1, 0))[0] & LATE
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_fast_lsb_first(dut):
+    """The burst unit with the other bit order, all roles, against reference devices that swap the bits."""
+    swap = lambda data: [int(f"{x:08b}"[::-1], 2) for x in data]
+    down, up = [0x96, 0x42, 0x0F], [0x2D, 0xB1, 0x70]
+    b = await bench(dut); await b.load("spi_fast", MODE="lsb")
+    dev = SpiTarget(0, 1, 2, 3, swap(up), tco=1); b.devices.append(dev)
+    await b.run(2, MONITOR, [0, 1, 2, 3], (4, 16, 0)); await b.run(0, A, [0, 1, 2, 3], (4, 16, 0))
+    await b.write(TX, message(down), 0)
+    assert await b.recv(0, 3) == [(1, x) for x in up]
+    assert await b.recv(2, 6) == [p for d, u in zip(down, up) for p in ((0, d), (1, u))]
+    assert dev.frames == [swap(down)]
+    await b.run(1, B, [4, 5, 6, 7], (4, 16, 0)); await b.write(TX, up, 1)
+    dev = SpiController(4, 5, 6, 7, 5, swap(down), b.n + 20, lead=40); b.devices[:] = [dev]
+    assert await b.recv(1, 3) == [(0, x) for x in down]
+    assert pack(dev.sampled) == swap(up)
+    await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def spi_fast_long_pause(dut):
+    """The host leaves a frame waiting for 40000 clocks. The next byte goes out at once all the same."""
+    b = await bench(dut); await b.load("spi_fast"); rec = Recorder(1); b.devices.append(rec)
+    await b.run(0, A, [0, 1, 2, 3], (4, 16, 0))
+    await b.write(TX, [0x11], 0); await b.clocks(40000)
+    at = b.n; await b.write(TX, message([0x22]), 0); await b.clocks(400)
+    late = [n for n, _ in rec.ev if n > at]
+    assert len(late) == 16 and late[-1] - at < 500, rec.ev[-20:]
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_fast_lets_go(dut):
+    """A target is off the data line within 5 clocks of the end of its select."""
+    b = await bench(dut); await b.load("spi_fast")
+    await b.run(0, B, [4, 5, 6, 7], (5, 16, 0)); await b.write(TX, [0x00], 0)
+    dev = SpiController(4, 5, 6, 7, 5, [0x34], b.n + 200, lead=40); b.devices.append(dev)
+    for _ in range(3000):
+        await FallingEdge(dut.clk)
+        if dev.sampled and int(dut.pads.value) >> 7 & 1: break
+    assert int(dut.uio_oe.value) >> 6 & 1
+    await b.clocks(5)
+    assert not int(dut.uio_oe.value) >> 6 & 1
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def full_transmit_queue(dut):
+    """The queue holds four words. A fifth is refused, and the host can see that."""
+    b = await bench(dut); await b.load("uart")
+    ref = Uart(0, 40); b.devices.append(ref)
+    await b.write(TX, [1, 2, 3, 4], 0)
+    assert not (await b.read(STATUS, 1, 0))[0] & OVF
+    await b.write(TX, [5], 0)
+    assert (await b.read(STATUS, 1, 0))[0] & OVF
+    await b.write(STATUS, [0], 0); await b.run(0, A, [0], (20, 20, 0)); await b.clocks(2500)
+    assert ref.rx == [1, 2, 3, 4], ref.rx
+    await b.clean(0)
+
+
 # ---- protocols the instruction set was not designed around ------------------------------------
 
 US = 12                                                          # clocks per "microsecond": 5x real speed
@@ -435,10 +578,11 @@ ROM = [0x28, 0xFF, 0x64, 0x1D, 0x92, 0x16, 0x05, 0xA1]
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def words_of_any_length(dut):
     """1 to 8 bit words at 7.5 MHz through a shift register of that length: each comes back a word later."""
-    for n in (1, 3, 5, 8):
+    rnd = random.Random(5)
+    for n in range(1, 9):
         b = await bench(dut); await b.load("bits")
         dev = ShiftRegister(0, 1, 2, 3, n); b.devices.append(dev)
-        words = [random.Random(n).randrange(1 << n) for _ in range(6)]
+        words = [rnd.randrange(1 << n) for _ in range(3)]; words = [x for w in words for x in (w, ~w & (1 << n) - 1)]
         for t, role in ((2, MONITOR), (0, A)): await b.run(t, role, [0, 1, 2, 3], (4, 24, 0), k=n)
         got = await b.talk({0: [w << 8 - n for w in words]}, {0: 6, 2: 12}, burst=1)
         assert dev.latched == words, (n, dev.latched)
@@ -472,7 +616,7 @@ async def can_sender(dut):
     await b.clean(0, 2)
     node.ack = False
     await b.talk({0: can_message(0x55, b"\x01")}, {2: 5}, limit=2000)
-    await b.clocks(1000); assert (await b.read(STATUS, 1, 0))[0] & FAULT
+    await b.clocks(3000); assert (await b.read(STATUS, 1, 0))[0] & FAULT
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")
@@ -484,11 +628,46 @@ async def can_receiver(dut):
     await b.run(0, B, [1, 0, 1], CAN_250K); await b.clocks(12 * 240); node.queue += frames
     heard = [x for i, d in frames[:2] for x in can_heard(i, d)] + can_heard(0x7F0, remote=8)
     got = await b.talk({}, {0: len(heard)}, limit=4000); assert got[0] == heard, got
-    await b.clocks(1000); assert node.log == ["sent"] * 3; await b.clean(0)
+    await b.clocks(3000); assert node.log == ["sent"] * 3; await b.clean(0)
     node.spoil = True; node.queue.append((0x111, b"\x42"))
     got = await b.talk({}, {0: 5}, limit=2000); assert got[0] == can_heard(0x111, b"\x42", good=0), got
-    await b.clocks(1000); assert node.log[3:] == ["no ack"]
+    await b.clocks(3000); assert node.log[3:] == ["no ack"]
     assert (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_broken_trailer(dut):
+    """A frame counts only if its delimiters and its end are clean. The next frame, right after, does."""
+    b = await bench(dut); await b.load("can")
+    node = CanNode(None, 240); b.devices.append(CanTransceiver(0, 1, node))
+    await b.run(0, B, [1, 0, 1], CAN_250K); await b.clocks(12 * 240)
+    for dirty in (0, 1, 2, 7):                                    # CRC delimiter, ACK delimiter, end of frame
+        node.dirty = dirty; node.queue.append((0x155, b"\x0f"))
+        got = await b.talk({}, {0: 5}, limit=2000); assert got[0] == can_heard(0x155, b"\x0f", good=0), (dirty, got)
+        assert (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
+        await b.clocks(3000); node.dirty = None; await b.write(STATUS, [0], 0)
+        node.queue += [(0x2AA, b"\xf0"), (0x2AB, b"")]
+        got = await b.talk({}, {0: 9}, limit=2000)
+        assert got[0] == can_heard(0x2AA, b"\xf0") + can_heard(0x2AB), (dirty, got)
+        await b.clocks(3000); await b.clean(0)
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_slow_host(dut):
+    """The host leaves the sender without data in the middle of a frame. It lets go of the bus at once."""
+    b = await bench(dut); await b.load("can")
+    node = CanNode(None, 240); b.devices.append(CanTransceiver(0, 1, node))
+    await b.run(0, A, [0, 0, 1], CAN_250K)
+    m = can_message(0x123, b"\x01\x02"); await b.write(TX, m[:3], 0)
+    await b.clocks(50 * 240)
+    assert int(dut.pads.value) & 1 and (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
+    assert node.log and "error" in node.log[0], node.log
+    await b.write(TX, m[3:], 0); await b.clocks(1000)
+    assert (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
+    await b.write(STATUS, [0], 0); node.log.clear()
+    await b.write(TX, can_message(0x124, b"\x07"), 0); await b.clocks(80 * 240)
+    assert node.log == [(0x124, b"\x07", True)], node.log
+    await b.clean(0)
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")
@@ -503,12 +682,12 @@ async def can_arbitration(dut):
     got = await b.talk({0: can_message(0x2FF, b"\x66") + can_message(0x301, b"\x01\x02\x03\x04\x05")},
                        {1: 14, 2: 14}, limit=4000)
     assert got[1] == got[2] == can_heard(0x400) + can_heard(0x2FF, b"\x66") + can_heard(0x300, b"\x07"), got
-    await b.clocks(1000); assert node.log == ["sent", "lost", (0x2FF, b"\x66", True), "sent"], node.log
+    await b.clocks(3000); assert node.log == ["sent", "lost", (0x2FF, b"\x66", True), "sent"], node.log
     assert (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
     await b.write(STATUS, [0], 0)
     got = await b.talk({0: can_message(0x301, b"\x01")}, {1: 5, 2: 5}, limit=2000)
     assert got[1] == got[2] == can_heard(0x301, b"\x01"), got
-    await b.clocks(1000); await b.clean(0, 1, 2)
+    await b.clocks(3000); await b.clean(0, 1, 2)
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
@@ -517,8 +696,9 @@ async def onewire_controller(dut):
     b = await bench(dut); await b.load("onewire")
     dev = OneWireDevice(0, US, ROM); b.devices.append(dev)
     await b.run(2, MONITOR, [0], OW_D, od=1); await b.run(0, A, [0], OW_D, od=1)
-    got = await b.talk({0: message([0x33] + [0xFF] * 8)}, {2: 9})
-    assert got[2] == [(0, x) for x in [0x33] + ROM], got
+    got = await b.talk({0: message([0x33] + [0xFF] * 8)}, {0: 9, 2: 18})
+    assert got[0] == [(1, x) for x in [0x33] + ROM], got
+    assert got[2][1::2] == got[0] and got[2][0] == (0, 0x33), got
     await b.clocks(700 * US)
     assert dev.log == ["R", 0x33, "R"], dev.log
     await b.clean(0, 2)
@@ -532,11 +712,18 @@ async def onewire_device(dut):
     await b.run(0, B, [0], OW_D, od=1); await b.run(2, MONITOR, [0], OW_D, od=1)
     await b.write(TX, [0xFF] + message([0x5A, 0xC1], RESTART), 0)
     dev = OneWireMaster(0, US, [0xBE], 2, b.n + 100); b.devices.append(dev)
-    got = await b.talk({}, {2: 3, 0: 3})
-    assert got[2] == got[0] == [(0, 0xBE), (0, 0x5A), (0, 0xC1)], got
+    got = await b.talk({}, {2: 6, 0: 3})
+    assert got[0][0] == (0, 0xBE) and got[2][1::2] == [(1, 0xBE), (1, 0x5A), (1, 0xC1)], got
     await b.clocks(1000 * US)
     assert dev.done and dev.present and dev.got == [0x5A, 0xC1]
     await b.clean(0, 2)
+    for one, zero in ((1, 60), (14, 75), (6, 118)):               # the corners of what a controller may do
+        await b.write(TX, [0xFF, 0xFF | RESTART], 0)
+        dev = OneWireMaster(0, US, [0xBE, 0x0F], 0, b.n + 100, one, zero); b.devices[:] = [dev]
+        got = await b.talk({}, {0: 2}); assert got[0] == [(0, 0xBE), (0, 0x0F)], (one, zero, got)
+        await b.clocks(1200 * US); assert dev.done and dev.present
+        s = (await b.read(STATUS, 1, 0))[0]; assert not s & (FAULT | LATE | OVF), (one, zero, hex(s))
+    await b.clean(0)
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
@@ -550,15 +737,27 @@ async def ps2_device(dut):
     await b.clean(0, 1, 2)
 
 
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def ps2_inhibit(dut):
+    """At the real 12.5 kHz: a host that stops the clock before a byte and in the middle of one gets it all again."""
+    b = await bench(dut); await b.load("ps2")
+    q = 1200                                                       # 20 us
+    dev = Ps2Host(0, 1, [(0, 30 * q), (52 * q, 60 * q)]); b.devices.append(dev)
+    await b.run(0, A, [0, 1], (q, 2 * q, 0), od=3); await b.write(TX, [0x1C, 0xF0, 0x5A], 0)
+    await b.clocks(220 * q)
+    assert dev.got == [0x1C, 0xF0, 0x5A] and not dev.errors, (dev.got, dev.errors)
+    await b.clean(0)
+
+
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def ps2_host(dut):
     """From a reference device; then a byte with the wrong parity raises the fault flag."""
     b = await bench(dut); await b.load("ps2")
     await b.run(0, B, [0, 1], (60, 120, 0), od=3)
-    b.devices.append(Ps2Device(0, 1, 60, [0xE0, 0x75, 0x07], b.n + 100))
+    b.devices.append(Ps2Device(0, 1, 60, [0xE0, 0x75, 0x07], b.n + 400))
     assert (await b.talk({}, {0: 3}))[0] == [(0, 0xE0), (0, 0x75), (0, 0x07)]
     await b.clocks(300); await b.clean(0)
-    b.devices[:] = [Ps2Device(0, 1, 60, [0x75], b.n + 10, spoil=[0])]
+    b.devices[:] = [Ps2Device(0, 1, 60, [0x75], b.n + 300, spoil=[0])]
     await b.clocks(4000)
     assert (await b.read(STATUS, 1, 0))[0] & FAULT
 
@@ -650,4 +849,13 @@ async def swd_target(dut):
     assert got == [(0, x) for x in (swd_request(0, 1), swd_request(2, 0), 0x78, 0x56, 0x34, 0x12, par)], got
     await b.clocks(1000)
     assert dev.done and dev.got == [(1, v, True), (1, None, None)], dev.got
+    # any number of ones and zeros in the reset, and silence after a request with the wrong parity
+    for ones, zeros in ((50, 2), (51, 3), (55, 2), (56, 7), (57, 5)):
+        dev = SwdHost(0, 1, 100, [(swd_request(0, 1), None)], b.n + 500, ones, zeros); b.devices[:] = [dev]
+        got = (await b.talk({0: [1, *swd_data(v)]}, {0: 1}))[0]; assert got == [(0, swd_request(0, 1))], (ones, zeros, got)
+        while not dev.done: await b.clocks(200)
+        assert dev.got == [(1, v, True)], (ones, zeros, dev.got)
+    dev = SwdHost(0, 1, 100, [(swd_request(0, 1) ^ 0x20, None)], b.n + 500); b.devices[:] = [dev]
+    while not dev.done: await b.clocks(200)
+    assert dev.got == [(7, None, None)] and (await b.read(RX, 1, 0))[0] >> 15 == 0, dev.got
     await b.clean(0)
