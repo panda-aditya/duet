@@ -1,12 +1,14 @@
 ## How it works
 
 Duet is a protocol emulator with four threads. A program describes both sides of a conversation,
-and each thread plays one party: A, B or a silent monitor. The same UART, SPI or I2C image is
-therefore the controller, the target and the bus analyser. See [isa.md](isa.md).
+and each thread plays one party: A, B or a silent monitor. The same image is therefore the
+controller, the target and the bus analyser. There are images for UART, SPI, I2C, CAN, 1-Wire, PS/2,
+JTAG, SWD and clocked words of any length. See [isa.md](isa.md).
 
 The threads take turns, one instruction per clock, from one 1024 x 16 program memory. A separate
 event unit in each thread drives and samples pins on every clock, so pin timing has one-clock
-resolution and does not depend on what the other threads do.
+resolution and does not depend on what the other threads do. It can also run whole bursts of
+clocked bits by itself, at up to 10 MHz.
 
 **Physical lines.** 0-7 are `uio[7:0]`. 8-10 are outputs on `uo[4:2]`. 11-15 are inputs on `ui[7:3]`.
 If threads drive the same line, a 0 wins.
@@ -26,8 +28,9 @@ by 16-bit words. Reads return one dummy word first.
 ## How to test
 
 Load a program, set a thread's pc, line map and offsets, then write its control word. Put bytes in
-the transmit queue with the last one tagged. `test/test.py` does this for every protocol.
+the transmit queue with the last one tagged. `test/test.py` does this for every protocol, and
+`tools/duethost.py` has the words. The head of each program in `fw/` says which lines and offsets it needs.
 
 ## External hardware
 
-I2C needs pull-ups. The program memory is lost when the design is deselected.
+I2C, 1-Wire and PS/2 need pull-ups, and CAN a transceiver. The program memory is lost when the design is deselected.

@@ -5,3 +5,8 @@ The competition allows AI tools and asks entrants to describe their use.
 - 24 Dec 2026: Claude surveyed the rules and public entries, proposed the choreography idea, and wrote
   the first RTL, assembler, firmware, tests and docs in one session. Aditya chose the competition;
   he had not yet reviewed the design when this was written.
+- 24 Dec 2026, later: working alone for some hours with Aditya's go-ahead, Claude added the burst unit, the `LATE` fixes,
+  the proofs and planted bugs in formal/, the assembler's checks, the programs and reference devices for CAN, 1-Wire,
+  PS/2, JTAG, SWD and odd-length words, and the layout settings with the IR-drop step. The idea behind that step came from
+  other entrants' public reports, credited in its source. Tests that failed were traced to a cause before anything changed;
+  some causes were in the design, some in the programs, and some in the reference devices.

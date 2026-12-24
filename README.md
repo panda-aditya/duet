@@ -21,10 +21,27 @@ bit:    put.B   miso            ; the target presents a bit
 Start a thread as A and it is the SPI controller. Start another as B from the same words and it is
 the target. Start a third as a monitor and it reports both directions without touching the bus.
 
+| Program | Words | Tested against |
+|---|---|---|
+| [uart](fw/uart.duet) | 16 | senders and a listener 3% off speed |
+| [spi](fw/spi.duet), [spi_fast](fw/spi_fast.duet) | 26, 13 | a reference target at 10 MHz and controller at 7.5 MHz, in all four modes |
+| [i2c](fw/i2c.duet) | 80 | a reference controller and target: repeated START, stretching, NACK |
+| [can](fw/can.duet) | 290 | a reference node 0.1% off speed: stuffing, CRC, arbitration, 125 and 250 kbit/s |
+| [onewire](fw/onewire.duet) | 41 | a reference master and ROM part |
+| [ps2](fw/ps2.duet) | 33 | a reference keyboard and host |
+| [jtag](fw/jtag.duet) | 28 | a reference TAP and controller |
+| [swd](fw/swd.duet) | 109 | a reference debug port and debugger: line reset, WAIT, parity |
+| [bits](fw/bits.duet) | 18 | a shift register: words of 1 to 8 bits at 7.5 MHz |
+
+The reference devices in [test/models.py](test/models.py) are plain Python and share nothing with the programs.
+
 - [Instruction set](docs/isa.md) · [Datasheet](docs/info.md) · [Where the project stands](docs/HANDOFF.md)
 
 ```sh
 sudo apt install iverilog && pip install -r test/requirements.txt
 make -C test                                  # all system tests
+python3 tools/test_duetasm.py                 # the assembler
 python3 tools/duetasm.py fw/spi.duet          # assemble and list
+formal/lockstep_sim.sh                        # do all parties stay in step? (needs verilator)
+cd formal && sby -f isolation.sby             # can one thread disturb another? (needs SymbiYosys)
 ```

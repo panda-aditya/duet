@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=12 PASS=12, about 30 s
+make -C test                # expect TESTS=31 PASS=31; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -36,51 +36,58 @@ That was a keyword search of five repos, not of the whole field. Search again be
 
 | Result | How to reproduce |
 |---|---|
-| UART, SPI mode 0 and I2C (repeated START, stretching, NACK) as A and B; UART, SPI and I2C also with a monitor | `make -C test` |
-| Each program agrees with an independent Python device model (the I2C target only with Duet's own controller) | same |
-| All roles hold the same T, to the clock, after every edge | test `roles_agree_on_time` |
-| A UART's edges don't move when three other threads run | test `isolation` |
-| Program sizes: UART 16 words, SPI 26, I2C 79, of 1024 | `tools/duetasm.py` |
-| About 16,200 standard cells, 0.23 mm2, plus a 0.08 mm2 memory macro, of about 1.0 mm2 | yosys 0.33, typical corner, before layout |
-| The suite also passes on the synthesised gate netlist: 11 pass, 1 skipped (it reads internal signals) | needs the model patch in "Known limits" 5; TT's `gl_test` job will do this on the laid-out netlist |
+| UART, SPI (all modes), I2C, CAN 2.0A, 1-Wire, PS/2, JTAG, SWD and 1 to 8 bit words, one image each for every role | `make -C test` |
+| Each program agrees with independent Python devices, on the side of A and on the side of B | same |
+| SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
+| CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
+| **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, pin or queue of thread 0 | `cd formal && sby -f isolation.sby` |
+| **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F, or one is `LATE`. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk) |
+| The same for all of those and for offers and bursts of 1-3 bits, by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
+| The proofs notice bugs: 13 of 13 planted ones are caught | `formal/mutants.sh` |
+| The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
 
-Longest logic path is about 4.4 ns at the slow corner from ABC, with **no wires**. The memory takes
-about 7.3 ns more to read at that corner, but goes straight into a register, so it is a separate path.
-It suggests 60 MHz (16.7 ns) is realistic but it is not a timing result.
+CI runs the tests on every push. `gh workflow run formal` runs the proofs, about half an hour.
 
-## What has not been done
+## Layout
 
-- **No layout.** The GDS flow and precheck have never run. src/config.json, src/pdn_cfg.tcl, odb_stripes.py and
-  librelane_plugin_sram_pdn.py are adapted from TinyTapeout/ttihp-cmos5l-sram-example for the 1024x16 macro.
-  Its power columns are at the same x positions as the example's, but this setup is untested. That example's open issues 2 and 3
-  cover narrow stripes and the IR-drop step failing.
-- No formal proofs. No FPGA run. Nothing measured on hardware.
-- Duet's I2C target has not been tested against an independent controller model.
+@@LAYOUT@@
+
+## Decisions made on the way
+
+- **LATE is now honest.** An observer that finds an edge already there used to take a wrong T silently. It raises `LATE`.
+  An edge that a party makes late counts from when it was made.
+- **Burst unit** (`stream`, `burst`): a small state machine per thread. It keeps the A/B/monitor meaning.
+- **IR-drop check.** The SRAM's LEF blocks Metal4 where the GDS has none, and OpenROAD since 26.4 calls every power
+  stripe across it a short. librelane_plugin_sram_irdrop.py runs the check on a scratch copy without that blockage, after comparing
+  the LEF with the GDS. The LEF, the GDS and everything delivered are untouched. The organisers have not ruled on
+  this: TinyTapeout/ttihp-cmos5l-sram-example issues 1, 3 and 4.
+- **SWD samples B's bits on the falling edge**, not the rising one that changes them.
+- Density 40% and synthesis for area: at 60%, and with synthesis for speed, Metal3 is too full to route.
 
 ## Known limits
 
-1. **SPI tops out near 1 MHz at 60 MHz.** A bit costs 9 instructions at 4 clocks each. Rivals reach 5-10 MHz.
-   This is the biggest weakness, and USB or Ethernet are out of reach until it is fixed.
-2. An SPI or I2C target's `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken frame. The host must stop it.
-3. SPI mode 0 only; the other modes need their own images or a polarity setting.
-4. The assembler does not check that shared branches use wire-visible data, or that offsets leave enough time.
-5. If IHP's cell models show X on every flop under Icarus 12, it is the `delayed_*` nets in their timing checks, not the design.
+1. SPI at 10 MHz is the ceiling at 60 MHz. No USB or Ethernet: they need line coding and faster sampling.
+2. Lockstep is proved per step and within bounds (offsets up to 6 clocks, start times within 8). That a whole program stays
+   in step follows by induction, on paper, from the assembler's check.
+3. A burst reached after its clock's second edge goes wrong without `LATE`. Programs must leave time (docs/isa.md).
+4. CAN: no 29-bit identifiers, no error frames, and it only synchronises at the start of a frame, so nodes must agree
+   within about 0.1%. At 250 kbit/s it samples mid-bit.
+5. PS/2: keyboard to host only. SWD: no multi-drop. JTAG: whole bytes.
+6. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
+7. If IHP's cell models show X on every flop under Icarus 12, it is the `delayed_*` nets in their timing checks, not the design.
    A copy with those nets renamed and the specify blocks removed works. Newer Icarus may not need it.
+8. No FPGA run. Nothing measured on hardware.
 
 ## Next steps
 
-1. **By 27 Dec: first layout.** `git init`, push to a private GitHub repo, enable Pages, and get `gds`, `precheck` and `gl_test`
-   green before adding features. Memory power is the likeliest problem.
-2. **By 2 Jan: speed.** Add a burst instruction per thread: N bits, both directions, with clock generation, in the event unit.
-   It must keep the A/B/monitor meaning. Target SPI at 10 MHz or more, then line coding (NRZI, Manchester) and bit stuffing.
-3. **By 7 Jan: the proof that sells the idea.** With SymbiYosys: (a) a thread's pins don't depend on other threads;
-   (b) two threads in opposite roles on the same program stay in step. Put the shared-branch rule in the assembler; (b) relies on it.
-4. **By 11 Jan: flexibility.** Protocols it wasn't designed for, each as one image with all roles: JTAG, SWD, PS/2, 1-Wire, CAN.
-   An FPGA demo if a board is available.
-5. **By 16 Jan: write-up**, in Aditya's own words, with the design understood well enough to defend. Then two days' margin.
+1. **Write-up**, in Aditya's own words, with the design understood well enough to defend. By 16 Jan, then two days' margin.
+2. Search the field again before claiming novelty: only five repos were searched, by keyword.
+3. FPGA demo, if there is a board.
+4. Before submitting: make the repo public, enable Pages (the `viewer` job needs it), fill in the submission form.
 
 ## Decisions for Aditya
 
 - Solo or team? The organisers strongly recommend teams.
 - Is there an FPGA board to use? Several rivals have hardware results.
 - Is the name, the top module `tt_um_panda_aditya_duet` and the author line right? The top module must be unique.
+- When to make the repo public.
