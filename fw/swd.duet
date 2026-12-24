@@ -1,24 +1,40 @@
 ; Arm Serial Wire Debug. A is the debugger, B the target. d1 = half an SWCLK period.
 ; A's message: the request byte; for a write, also 4 data bytes and the parity bit in a fifth.
+; The bytes ff ff ff ff ff ff ff 3f are a line reset; the first bit of any other must be 1.
 ; B's queue: the acknowledge (1 = OK, 2 = WAIT, 4 = FAULT); for a read, 4 data bytes and parity.
 ; Everything is LSB first. The 3-bit acknowledge and the parity bit arrive in the top bits of a byte.
-; A changes SWDIO after the falling edge, B after the rising edge; both are read on the rising edge.
+; A changes SWDIO after the falling edge and is read on the rising one. B changes it after the rising
+; edge, so its bits are read on the falling edge, halfway through, not at the edge that changes them.
 .line ck 0
 .line io 1
 
         set.A   ck 0
         set.A   io 0
+rest:   chk     ck 0            ; until A drives it, the clock may float high
+        bf      rest
 next:   clr
         ldi     sa 0
         ldi     sb 0
         pull.A
         anc.A
-        ldi     c 8
-req:    put.A   io lsb
+        ldi     c 6
+start:  put.A   io lsb          ; low bits before the start bit are idle clocks
         edge.A  ck 1 +d1
         get.A   io lsb
         edge.A  ck 0 +d1
+        b0      start
+req:    put.A   io lsb
+        edge.A  ck 1 +d1
+        get.A   io lsb
+        chk     io 0            ; counts for the last of the six, the stop bit
+        edge.A  ck 0 +d1
         djnz    req
+        put.A   io lsb          ; park bit
+        edge.A  ck 1 +d1
+        get.A   io lsb
+        edge.A  ck 0 +d1
+        bf      next            ; stop 0 and park 1, or it is part of a line reset: nobody answers
+        b0      next
         push.A  hi
         rel.A   io              ; turnaround
         pull.B  nb
@@ -27,8 +43,8 @@ req:    put.A   io lsb
         ldi     c 3
 ack:    put.B   io lsb
         edge.A  ck 0 +d1
-        edge.A  ck 1 +d1
         get.B   io lsb
+        edge.A  ck 1 +d1
         djnz    ack
         push.B  hi
         ldi     y 0
@@ -51,25 +67,27 @@ read:   pull.B
         ldi     c 8
 rbit:   put.B   io lsb
         edge.A  ck 0 +d1
-        edge.A  ck 1 +d1
         get.B   io lsb
+        edge.A  ck 1 +d1
         djnz    rbit
         push.B  hi
         cmp     y x
         sub     y x
         bf      read
+        ldi     sb 0
         pull.B
         anc.A
         put.B   io lsb          ; parity
         edge.A  ck 0 +d1
-        edge.A  ck 1 +d1
         get.B   io lsb
+        edge.A  ck 1 +d1
         push.B  hi
 noack:  rel.B   io              ; turnaround
         anc.A
         edge.A  ck 0 +d1
         edge.A  ck 1 +d1
         edge.A  ck 0 +d1
+        bnotA   done            ; only A has a message to finish
 drop:   blast   done            ; a refused write leaves data in the queue
         pull.A
         jmp     drop
@@ -91,6 +109,7 @@ wbit:   put.A   io lsb
         cmp     y x
         sub     y x
         bf      wbyte
+        ldi     sa 0
         pull.A
         anc.A
         put.A   io lsb          ; parity
