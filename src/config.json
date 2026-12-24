@@ -13,7 +13,7 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 40,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
@@ -36,10 +36,14 @@
 
   "//": "======== IHP SRAM macro (RM_IHPSG13_1P_1024x16_c2_bm_bist) ========",
 
-  "//": "Insert the Project.ExtendPowerStripes step (librelane_plugin_sram_pdn.py) after the PDN generator.",
+  "//": "Insert the Project.ExtendPowerStripes step (librelane_plugin_sram_pdn.py) after the PDN generator,",
+  "//": "and run the IR-drop report with the macro's Metal4 as really drawn (librelane_plugin_sram_irdrop.py).",
   "meta": {
     "flow": "Classic",
-    "substituting_steps": { "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes" }
+    "substituting_steps": {
+      "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
+      "OpenROAD.IRDropReport": "Project.IRDropReport"
+    }
   },
 
   "//": "Macro views straight from the PDK (sg13cmos5l_sram is a link to sg13g2_sram).",

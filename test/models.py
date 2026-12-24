@@ -198,6 +198,224 @@ class I2cTiming:
         self.c, self.d = c, d
 
 
+class OneWireDevice:
+    """A read-only-memory part like a DS18B20: presence, then READ ROM (0x33). Times from its data
+    sheet: reset at least 480 us, presence after 15-60 us for 60-240 us, bits read after 15-60 us."""
+    def __init__(self, pin, us, rom):
+        self.pin, self.us, self.rom = pin, us, rom
+        self.prev, self.fell, self.low_until, self.low_from = 1, 0, -1, 0
+        self.log, self.bits, self.out, self.look = [], [], [], None
+
+    def step(self, n, pads, drive):
+        v = pads >> self.pin & 1
+        if self.prev and not v:
+            self.fell = n
+            if self.out:
+                if not self.out.pop(0): self.low_from, self.low_until = n, n + 30 * self.us
+            else: self.look = n + 30 * self.us
+        if not self.prev and v and n - self.fell >= 480 * self.us:
+            self.low_from, self.low_until = n + 30 * self.us, n + 150 * self.us
+            self.log.append("R"); self.bits, self.out, self.look = [], [], None
+        if self.look is not None and n >= self.look and n - self.fell < 100 * self.us:
+            self.look = None; self.bits.append(v)
+            if len(self.bits) == 8:
+                self.log.append(pack(self.bits[::-1])[0]); self.bits = []
+                if self.log[-1] == 0x33: self.out = [b >> i & 1 for b in self.rom for i in range(8)]
+        self.prev = v
+        if self.low_from <= n < self.low_until: drive(self.pin, 0)
+
+
+class Script:
+    """Base of the reference controllers: run() is a generator advanced once per clock."""
+    def __init__(self, pins, start):
+        self.pins, self.start, self.out, self.done = pins, start, [None] * len(pins), False
+        self.script = self.main()
+
+    def main(self):
+        yield from self.run(); self.done = True
+
+    def step(self, n, pads, drive):
+        self.level = [pads >> p & 1 for p in self.pins]
+        if n >= self.start: next(self.script, None)
+        for p, v in zip(self.pins, self.out):
+            if v is not None: drive(p, v)
+
+    def wait(self, n):
+        for _ in range(int(n)): yield
+
+
+class OneWireMaster(Script):
+    """Reset, then writes bytes, then reads n."""
+    def __init__(self, pin, us, send, n, start):
+        self.us, self.send, self.n, self.got, self.present = us, send, n, [], None
+        super().__init__([pin], start)
+
+    def low(self, us):
+        self.out[0] = 0; yield from self.wait(us * self.us); self.out[0] = None
+
+    def reset(self):
+        yield from self.low(500); yield from self.wait(70 * self.us)
+        self.present = not self.level[0]
+        yield from self.wait(430 * self.us)
+
+    def run(self):
+        yield from self.reset()
+        for byte in self.send:
+            for i in range(8):
+                low = 6 if byte >> i & 1 else 60
+                yield from self.low(low); yield from self.wait((75 - low) * self.us)
+        for _ in range(self.n):
+            r = 0
+            for i in range(8):
+                yield from self.low(6); yield from self.wait(8 * self.us)
+                r |= self.level[0] << i
+                yield from self.wait(61 * self.us)
+            self.got.append(r)
+        yield from self.reset()
+
+
+class Ps2Host:
+    """Reads on the falling clock; checks start, odd parity and stop."""
+    def __init__(self, clk, dat):
+        self.clk, self.dat, self.prev, self.bits, self.got, self.errors = clk, dat, 1, [], [], 0
+
+    def step(self, n, pads, drive):
+        c = pads >> self.clk & 1
+        if self.prev and not c:
+            self.bits.append(pads >> self.dat & 1)
+            if len(self.bits) == 11:
+                self.errors += self.bits[0] != 0 or self.bits[10] != 1 or sum(self.bits[1:10]) % 2 != 1
+                self.got += pack(self.bits[8:0:-1]); self.bits = []
+        self.prev = c
+
+
+class Ps2Device(Script):
+    def __init__(self, clk, dat, quarter, data, start, spoil=()):
+        self.q, self.data, self.spoil = quarter, data, spoil
+        super().__init__([clk, dat], start)
+
+    def run(self):
+        for j, byte in enumerate(self.data):
+            bits = [byte >> i & 1 for i in range(8)]
+            for b in [0, *bits, 1 - sum(bits) % 2 ^ (j in self.spoil), 1]:
+                self.out[1] = None if b else 0; yield from self.wait(self.q)
+                self.out[0] = 0; yield from self.wait(2 * self.q)
+                self.out[0] = None; yield from self.wait(self.q)
+            self.out[1] = None; yield from self.wait(4 * self.q)
+
+
+class JtagTap:
+    """IEEE 1149.1 TAP: 4-bit IR, IDCODE (1, chosen by reset), an 8-bit register (2), BYPASS (others)."""
+    NEXT = {"TLR": ("RTI", "TLR"), "RTI": ("RTI", "SDR"), "SDR": ("CDR", "SIR"), "CDR": ("ShDR", "E1DR"),
+            "ShDR": ("ShDR", "E1DR"), "E1DR": ("PDR", "UDR"), "PDR": ("PDR", "E2DR"), "E2DR": ("ShDR", "UDR"),
+            "UDR": ("RTI", "SDR"), "SIR": ("CIR", "TLR"), "CIR": ("ShIR", "E1IR"), "ShIR": ("ShIR", "E1IR"),
+            "E1IR": ("PIR", "UIR"), "PIR": ("PIR", "E2IR"), "E2IR": ("ShIR", "UIR"), "UIR": ("RTI", "SDR")}
+
+    def __init__(self, tck, tms, tdi, tdo, idcode, reg=0):
+        self.p, self.idcode, self.reg = (tck, tms, tdi, tdo), idcode, reg
+        self.state, self.ir, self.sr, self.len, self.tdo, self.prev = "RTI", 15, 0, 1, None, 0
+
+    def step(self, n, pads, drive):
+        tck, tms, tdi = (pads >> i & 1 for i in self.p[:3])
+        if tck and not self.prev:
+            st = self.state
+            if st == "CDR": self.sr, self.len = {1: (self.idcode, 32), 2: (self.reg, 8)}.get(self.ir, (0, 1))
+            if st == "CIR": self.sr, self.len = 0b0101, 4
+            if st in ("ShDR", "ShIR"): self.sr = self.sr >> 1 | tdi << self.len - 1
+            self.state = self.NEXT[st][tms]
+            if self.state == "TLR": self.ir = 1
+        if self.prev and not tck:
+            if self.state == "UDR" and self.ir == 2: self.reg = self.sr
+            if self.state == "UIR": self.ir = self.sr
+            self.tdo = self.sr & 1 if self.state in ("ShDR", "ShIR") else None
+        self.prev = tck
+        if self.tdo is not None: drive(self.p[3], self.tdo)
+
+
+class JtagController(Script):
+    def __init__(self, tck, tms, tdi, tdo, half, bits, start):
+        self.half, self.bits, self.got = half, bits, []
+        super().__init__([tck, tms, tdi, tdo], start); self.out[0] = 0
+
+    def run(self):
+        for tms, tdi in self.bits:
+            self.out[1:3] = [tms, tdi]; yield from self.wait(self.half)
+            self.got.append(self.level[3])
+            self.out[0] = 1; yield from self.wait(self.half)
+            self.out[0] = 0
+
+
+class SwdTarget:
+    """Arm debug interface, line level: 32-bit registers by request address, answers with `ack`."""
+    def __init__(self, ck, io, regs, ack=1):
+        self.p, self.regs, self.ack, self.log = (ck, io), regs, ack, []
+        self.prev, self.out = 0, None
+        self.script = self.run(); next(self.script)
+
+    def step(self, n, pads, drive):
+        ck, io = (pads >> i & 1 for i in self.p)
+        if ck and not self.prev: self.script.send(io)             # reads and then drives on rising edges
+        self.prev = ck
+        if self.out is not None: drive(self.p[1], self.out)
+
+    def run(self):
+        while True:
+            if not (yield): continue
+            r = []
+            for _ in range(7): r.append((yield))
+            ok = sum(r[:4]) % 2 == r[4] and r[5:] == [0, 1]
+            if not ok: self.log.append("bad request"); continue
+            read, addr = r[1], r[0] | r[2] << 1 | r[3] << 2
+            yield
+            for i in range(3): self.out = self.ack >> i & 1; yield
+            if self.ack != 1: self.out = None; self.log.append("refused"); yield; continue
+            if read:
+                v = self.regs[addr]
+                for b in [v >> i & 1 for i in range(32)] + [bin(v).count("1") % 2]: self.out = b; yield
+                self.out = None; self.log.append(("read", addr)); yield
+            else:
+                self.out = None; yield
+                v = 0
+                for i in range(32): v |= (yield) << i
+                good = (yield) == bin(v).count("1") % 2
+                if good: self.regs[addr] = v
+                self.log.append(("write", addr, v) if good else "bad parity")
+
+
+class SwdHost(Script):
+    """ops: (request byte, None) to read or (request byte, value) to write. Notes (ack, data, parity ok)."""
+    def __init__(self, ck, io, half, ops, start):
+        self.half, self.ops, self.got = half, ops, []
+        super().__init__([ck, io], start); self.out = [0, 0]
+
+    def clock(self, v):
+        self.out[1] = v; yield from self.wait(self.half)
+        got = self.level[1]
+        self.out[0] = 1; yield from self.wait(self.half)
+        self.out[0] = 0
+        return got
+
+    def take(self, n):
+        v = 0
+        for i in range(n): v |= (yield from self.clock(None)) << i
+        return v
+
+    def run(self):
+        for req, value in self.ops:
+            for i in range(8): yield from self.clock(req >> i & 1)
+            yield from self.clock(None)
+            ack, data, good = (yield from self.take(3)), None, None
+            if ack == 1 and value is None:
+                data = yield from self.take(32)
+                good = (yield from self.take(1)) == bin(data).count("1") % 2
+            yield from self.clock(None)
+            if ack == 1 and value is not None:
+                for i in range(32): yield from self.clock(value >> i & 1)
+                yield from self.clock(bin(value).count("1") % 2)
+            self.got.append((ack, data, good))
+            for _ in range(8): yield from self.clock(0)
+
+
 class Recorder:
     """Every pad change on the chosen pins, with its clock number."""
     def __init__(self, mask):

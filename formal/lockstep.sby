@@ -1,0 +1,63 @@
+[tasks]
+edge
+set
+put
+get
+chk
+offer
+burst
+burst2 : burst half2 abc
+edge_cover : edge cover
+set_cover : set cover
+put_cover : put cover
+get_cover : get cover
+chk_cover : chk cover
+offer_cover : offer cover
+burst_cover : burst cover
+edge_y : edge yices
+edge_a : edge abc
+set_y : set yices
+set_a : set abc
+put_y : put yices
+put_a : put abc
+get_y : get yices
+get_a : get abc
+chk_y : chk yices
+chk_a : chk abc
+offer_y : offer yices
+offer_a : offer abc
+burst_y : burst yices
+burst_a : burst abc
+
+[options]
+~cover: mode bmc
+cover: mode cover
+offer: depth 59
+burst: depth 73
+edge: depth 35
+set: depth 35
+put: depth 35
+get: depth 35
+chk: depth 35
+
+[engines]
+yices: smtbmc yices
+abc: abc bmc3
+--pycode-begin--
+if 'yices' not in tags and 'abc' not in tags: output('smtbmc bitwuzla')
+--pycode-end--
+
+[script]
+edge: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=1 -DOP=1 -DDONE_BY=33 duet_thread.v lockstep.sv
+set: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=1 -DOP=2 -DDONE_BY=33 duet_thread.v lockstep.sv
+put: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=1 -DOP=3 -DDONE_BY=33 duet_thread.v lockstep.sv
+get: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=1 -DOP=4 -DDONE_BY=33 duet_thread.v lockstep.sv
+chk: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=1 -DOP=5 -DDONE_BY=33 duet_thread.v lockstep.sv
+offer: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=2 -DOP=0 -DDONE_BY=57 duet_thread.v lockstep.sv
+half2: verilog_defines -DHALF=2
+burst: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=305 -DSTEP=3 -DOP=0 -DDONE_BY=71 duet_thread.v lockstep.sv
+prep -top lockstep
+
+[files]
+lockstep.sv
+../src/duet_thread.v

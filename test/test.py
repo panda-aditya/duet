@@ -93,6 +93,20 @@ class Bench:
             await self.clocks(200)
         raise AssertionError(f"thread {t}: wanted {n} bytes, got {got}")
 
+    async def talk(self, feeds, wants, limit=400):
+        """Keep the queues of `feeds` {thread: words} filled while collecting `wants` {thread: count}."""
+        feeds, got = {t: list(w) for t, w in feeds.items()}, {t: [] for t in wants}
+        for _ in range(limit):
+            for t in {**feeds, **wants}:
+                s = (await self.read(STATUS, 1, t))[0]
+                room, have = 4 - (s >> 12 & 7), s >> 8 & 15
+                if feeds.get(t) and room:
+                    await self.write(TX, feeds[t][:room], t); del feeds[t][:room]
+                if t in got and have:
+                    got[t] += [(w >> 8 & 1, w & 255) for w in await self.read(RX, have, t) if w >> 15]
+            if not any(feeds.values()) and all(len(got[t]) >= n for t, n in wants.items()): return got
+        raise AssertionError(f"wanted {wants}, got {got}")
+
     async def clean(self, *threads):
         for t in threads:
             s = (await self.read(STATUS, 1, t))[0]
@@ -408,3 +422,152 @@ async def isolation(dut):
         traces.append([(n - start, v) for n, v in edges if n >= start])
         b.devices.clear()
     assert traces[0] == traces[1] and len(traces[0]) > 8
+
+
+# ---- protocols the instruction set was not designed around ------------------------------------
+
+US = 12                                                          # clocks per "microsecond": 5x real speed
+OW_D = (6 * US, 48 * US, 430 * US)
+ROM = [0x28, 0xFF, 0x64, 0x1D, 0x92, 0x16, 0x05, 0xA1]
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def onewire_controller(dut):
+    """READ ROM from a reference device, watched by a monitor; then again with nobody there."""
+    b = await bench(dut); await b.load("onewire")
+    dev = OneWireDevice(0, US, ROM); b.devices.append(dev)
+    await b.run(2, MONITOR, [0], OW_D, od=1); await b.run(0, A, [0], OW_D, od=1)
+    got = await b.talk({0: message([0x33] + [0xFF] * 8)}, {2: 9})
+    assert got[2] == [(0, x) for x in [0x33] + ROM], got
+    await b.clocks(700 * US)
+    assert dev.log == ["R", 0x33, "R"], dev.log
+    await b.clean(0, 2)
+    b.devices.clear(); await b.write(TX, message([0xCC]), 0); await b.clocks(2000 * US)
+    assert (await b.read(STATUS, 1, 0))[0] & FAULT
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def onewire_device(dut):
+    b = await bench(dut); await b.load("onewire")
+    await b.run(0, B, [0], OW_D, od=1); await b.run(2, MONITOR, [0], OW_D, od=1)
+    await b.write(TX, [0xFF] + message([0x5A, 0xC1], RESTART), 0)
+    dev = OneWireMaster(0, US, [0xBE], 2, b.n + 100); b.devices.append(dev)
+    got = await b.talk({}, {2: 3, 0: 3})
+    assert got[2] == got[0] == [(0, 0xBE), (0, 0x5A), (0, 0xC1)], got
+    await b.clocks(1000 * US)
+    assert dev.done and dev.present and dev.got == [0x5A, 0xC1]
+    await b.clean(0, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def ps2_device(dut):
+    b = await bench(dut); await b.load("ps2")
+    dev, data = Ps2Host(0, 1), [0x1C, 0xF0, 0x00, 0xFF, 0x5A]; b.devices.append(dev)
+    for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0, 1], (60, 120, 0), od=3)
+    got = await b.talk({0: data}, {1: 5, 2: 5})
+    assert got[1] == got[2] == [(0, x) for x in data], got
+    assert dev.got == data and not dev.errors
+    await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def ps2_host(dut):
+    """From a reference device; then a byte with the wrong parity raises the fault flag."""
+    b = await bench(dut); await b.load("ps2")
+    await b.run(0, B, [0, 1], (60, 120, 0), od=3)
+    b.devices.append(Ps2Device(0, 1, 60, [0xE0, 0x75, 0x07], b.n + 100))
+    assert (await b.talk({}, {0: 3}))[0] == [(0, 0xE0), (0, 0x75), (0, 0x07)]
+    await b.clocks(300); await b.clean(0)
+    b.devices[:] = [Ps2Device(0, 1, 60, [0x75], b.n + 10, spoil=[0])]
+    await b.clocks(4000)
+    assert (await b.read(STATUS, 1, 0))[0] & FAULT
+
+
+def jtag_scan(ir, dr, n):
+    """TMS/TDI pairs from Run-Test/Idle and back: a 4-bit IR scan if ir is given, then n bits of DR."""
+    bits = []
+    for head, v, k in ([([1, 1, 0, 0], ir, 4)] if ir is not None else []) + [([1, 0, 0], dr, n)]:
+        bits += [(m, 0) for m in head] + [(int(i == k - 1), v >> i & 1) for i in range(k)] + [(1, 0), (0, 0)]
+    return bits
+
+
+def lsb_bytes(bits): return [sum(b << i for i, b in enumerate(bits[j:j + 8])) for j in range(0, len(bits), 8)]
+
+
+JTAG = [(1, 0)] * 5 + [(0, 0)] + jtag_scan(None, 0, 32) + jtag_scan(2, 0xA7, 8) + jtag_scan(None, 0x3C, 8)
+JTAG += [(0, 0)] * (-len(JTAG) % 8)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def jtag_controller(dut):
+    """Reset, IDCODE, then write and read back a register of a reference TAP."""
+    b = await bench(dut); await b.load("jtag")
+    dev = JtagTap(0, 1, 2, 3, 0x149511C3, reg=0x55); b.devices.append(dev)
+    await b.run(2, MONITOR, [0, 1, 2, 3], (45, 0, 0)); await b.run(0, A, [0, 1, 2, 3], (45, 0, 0))
+    tms, tdi = (lsb_bytes([x[i] for x in JTAG]) for i in (0, 1))
+    got = await b.talk({0: [w for p in zip(tms, tdi) for w in p]}, {0: len(tms), 2: 3 * len(tms)})
+    tdo = [w >> i & 1 for _, w in got[0] for i in range(8)]
+    assert sum(v << i for i, v in enumerate(tdo[9:41])) == 0x149511C3
+    assert lsb_bytes(tdo[56:64]) == [0x55] and lsb_bytes(tdo[69:77]) == [0xA7] and dev.reg == 0x3C
+    seen = [w >> i & 1 for s, w in got[2] if not s for i in range(8)]
+    assert list(zip(seen[::2], seen[1::2])) == JTAG
+    assert [w for w in got[2] if w[0]] == got[0]
+    await b.clean(0, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def jtag_device(dut):
+    b = await bench(dut); await b.load("jtag")
+    await b.write(TX, [0xC5, 0x3A, 0x0F], 0)
+    await b.run(0, B, [0, 1, 2, 3], (45, 0, 0))
+    dev = JtagController(0, 1, 2, 3, 60, JTAG[:24], b.n + 200); b.devices.append(dev)
+    got = (await b.talk({}, {0: 6}))[0]
+    seen = [w >> i & 1 for _, w in got for i in range(8)]
+    assert list(zip(seen[::2], seen[1::2])) == JTAG[:24]
+    assert lsb_bytes(dev.got) == [0xC5, 0x3A, 0x0F]
+    await b.clean(0)
+
+
+def swd_request(addr, read):
+    """addr: APnDP in bit 0, A[2] and A[3] above it."""
+    r = [addr & 1, read, addr >> 1 & 1, addr >> 2 & 1]
+    return lsb_bytes([1, *r, sum(r) % 2, 0, 1])[0]
+
+
+def swd_data(v): return [*v.to_bytes(4, "little"), bin(v).count("1") % 2]
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def swd_controller(dut):
+    """Read an ID, write a register, read it back, then have a write refused with WAIT."""
+    b = await bench(dut); await b.load("swd")
+    dev, v = SwdTarget(0, 1, {0: 0x2BA01477, 2: 0}), 0xDEADBEEF; b.devices.append(dev)
+    await b.run(2, MONITOR, [0, 1], (40, 0, 0)); await b.run(0, A, [0, 1], (40, 0, 0))
+    r0, w2, r2 = swd_request(0, 1), swd_request(2, 0), swd_request(2, 1)
+    words = message([r0]) + message([w2] + swd_data(v)) + message([r2])
+    got = await b.talk({0: words}, {0: 13, 2: 21})
+    ok, reply = (1, 0x20), lambda x: [(1, d) for d in x.to_bytes(4, "little")] + [(1, bin(x).count("1") % 2 << 7)]
+    assert got[0] == [ok, *reply(0x2BA01477), ok, ok, *reply(v)], got[0]
+    sent = [(0, d) for d in v.to_bytes(4, "little")] + [(0, bin(v).count("1") % 2 << 7)]
+    assert got[2] == [(0, r0), ok, *reply(0x2BA01477), (0, w2), ok, *sent, (0, r2), ok, *reply(v)], got[2]
+    dev.ack = 2
+    got = await b.talk({0: message([w2] + swd_data(1))}, {0: 1}); assert got[0] == [(1, 0x40)]
+    dev.ack = 1
+    got = await b.talk({0: message([r2])}, {0: 6}); assert got[0] == [ok, *reply(v)]
+    assert dev.log == [("read", 0), ("write", 2, v), ("read", 2), "refused", ("read", 2)], dev.log
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def swd_target(dut):
+    b = await bench(dut); await b.load("swd")
+    await b.run(0, B, [0, 1], (40, 0, 0))
+    v = 0x0BC12477; await b.write(TX, [1, *swd_data(v)[:3]], 0)
+    dev = SwdHost(0, 1, 100, [(swd_request(0, 1), None), (swd_request(2, 0), 0x12345678)], b.n + 1000)
+    b.devices.append(dev)
+    got = (await b.talk({0: [*swd_data(v)[3:], 1]}, {0: 7}))[0]
+    par = bin(0x12345678).count("1") % 2 << 7
+    assert got == [(0, x) for x in (swd_request(0, 1), swd_request(2, 0), 0x78, 0x56, 0x34, 0x12, par)], got
+    await b.clocks(1000)
+    assert dev.done and dev.got == [(1, v, True), (1, None, None)], dev.got
+    await b.clean(0)

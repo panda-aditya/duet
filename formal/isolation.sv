@@ -56,6 +56,7 @@ module isolation (
     // queue pointers agree with the fill level (ff = {tx: wp rp level entries, rx: the same})
     txq:     assert (ff[0][128:127] == ff[0][126:125] + ff[0][123:122] && ff[0][124:122] <= 3'd4);
     rxq:     assert (ff[0][81:79] == ff[0][78:76] + ff[0][74:72] && ff[0][75:72] <= 4'd8);
+    burst:   assert (!th[0][49] || th[0][85]);           // bst implies busy; lockstep.sv relies on it
     clocks:  assert (sh[0][67:34] == sh[1][67:34]);
     decode:  assert (ex[0][17:16] == ex[1][17:16] && sh[0][0] == sh[1][0]);
     if (ex[0][17]) words: assert (ex[0][15:0] == ex[1][15:0]);
