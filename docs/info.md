@@ -3,7 +3,7 @@
 Duet is a protocol emulator with four threads. A program describes both sides of a conversation,
 and each thread plays one party: A, B or a silent monitor. The same image is therefore the
 controller, the target and the bus analyser. There are images for UART, SPI, I2C, CAN, 1-Wire, PS/2,
-JTAG, SWD, WS2812, DALI, HDLC, USB at low and full speed, and clocked words of 1 to 8 bits. See [isa.md](isa.md).
+JTAG, SWD, WS2812, DALI, HDLC, Modbus RTU (device side), USB at low and full speed, and clocked words of 1 to 8 bits. See [isa.md](isa.md).
 
 The threads take turns, one instruction per clock, from one 1024 x 16 program memory. A separate
 event unit in each thread drives and samples pins on every clock, so pin timing has one-clock

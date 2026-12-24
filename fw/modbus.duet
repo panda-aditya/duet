@@ -1,0 +1,149 @@
+; Modbus RTU device (8N1), and the understudy of one. Role B; nothing else is in this image.
+; It passes each request on to its host, and checks the CRC. If that is right and the request is for this address, it waits for the reply
+; in its queue, CRC included, and sends it. The host has to give one for each such request.
+; The understudy is given the same reply as the device it stands in for. While that one sends, it compares every bit, and drives nothing.
+; If the line is high where a 0 belongs, the device is gone: the understudy pulls the line low within the same bit, before the controller
+; samples it, and sends the rest. The controller notices nothing. FAULT tells the host about it.
+; It only works for a device that would say exactly the same: a live one that sends a 1 for the understudy's 0 is taken for dead.
+; If it sends a 0 for a 1 it is alive and knows better: the understudy drops its reply, with FAULT too.
+; K = address << 8, + 1 for the device, + 0 for an understudy.
+; d1 = a quarter of a bit, at least 50 clocks. d2 = how long the device may pause between bytes: more than its longest gap, less than the 1.5
+; characters that Modbus allows. d3 = 1.5 characters: the end of a request. The understudy's reply has to be there before the device's begins,
+; and it waits 8 x d3 for that. Open drain (od = 0b0001), with a pull-up; an RS-485 transceiver needs its driver enabled by the 0s.
+.line bus 0
+.apart
+
+.macro quarters3
+        chk     bus 0 +d1       ; only to let the time pass
+        chk     bus 0 +d1
+        chk     bus 0 +d1
+.end
+
+; a byte, from its start edge to the middle of its stop bit. F = framing error
+.macro byte
+        chk     bus 0 +d1
+        chk     bus 0 +d1
+        ldi     c 8
+b@:     quarters3
+        get.A   bus +d1 lsb
+        crc     x y lsb
+        djnz    b@
+        quarters3
+        push.A  hi
+        chk     bus 1 +d1
+.end
+
+; the next byte of the reply, as the bits on the line: a 0, then the byte
+.macro next
+        pull.B
+        mov     sb o
+        ldi     y 0xff
+        and     sb y
+        add     sb sb
+        ldi     y 0             ; with this polynomial, `crc` only shifts
+.end
+
+start:  anc
+quiet:  ldi     c 66            ; 1.5 characters of idle line
+q1:     chk     bus 1 +d1
+        bf      quiet
+        djnz    q1
+idle:   clr
+        ldi     x 0xff
+        ldih    x 0xff
+        ldi     y 0x01
+        ldih    y 0xa0
+        ldi     sa 0
+        edge.A  bus 0
+        byte
+        mov     sb sa           ; the address, above a 0
+        bf      quiet
+more:   edge.A  bus 0 to=d3
+        bf      ended
+        byte
+        bnf     more
+        jmp     quiet
+ended:  ldi     y 0
+        cmp     x y             ; the CRC of a good request leaves 0
+        bf      idle
+        xor     sb k
+        ldi     y 0xfe
+        ldih    y 0xff
+        and     sb y
+        ldi     y 0
+        cmp     sb y
+        bf      idle            ; for somebody else
+
+        next
+        mov     sa k
+        bsa1    send
+        anc
+        ldi     c 8
+first:  edge.A  bus 0 to=d3
+        bnf     follow
+        djnz    first
+gone:   fault                   ; it did not even begin this byte
+send:   anc
+        ldi     c 9
+        jmp     abit
+
+; ---- the device sends, and we compare ----
+follow: ldi     c 9
+fbit:   mov     sa sb
+        bsa1    one
+        get.A   bus +d1         ; a 0
+        b1      dead0
+        mov     x t
+        edge.A  bus 1 to=d1     ; and it has to stay there until well after the middle
+        bnf     dead1
+        mov     x t
+        edge.A  bus 1 to=d1
+        bnf     dead2
+        rel.B   bus +d1
+        jmp     fnext
+one:    get.A   bus +d1
+        b0      other
+        rel.B   bus +d1
+        rel.B   bus +d1
+        rel.B   bus +d1
+fnext:  crc     sb y lsb
+        djnz    fbit
+        get.A   bus +d1         ; the stop bit
+        b0      other
+        rel.B   bus +d1
+        blast   idle            ; it has said it all
+        next
+        edge.A  bus 0 to=d2
+        bnf     follow
+        jmp     gone
+other:  fault
+drop:   blast   start
+        pull.B
+        jmp     drop
+
+; ---- we send ----
+dead1:  mov     t x             ; back from the edge to where this quarter began
+dead0:  set.B   bus 0
+        fault
+        chk     bus 0 +d1
+        chk     bus 0 +d1
+        jmp     anext
+dead2:  mov     t x
+        set.B   bus 0
+        fault
+        chk     bus 0 +d1
+        jmp     anext
+abit:   mov     x sb
+        put.B   bus x +d1
+        quarters3
+anext:  crc     sb y lsb
+        djnz    abit
+        set.B   bus 1 +d1       ; stop bit
+        blast   done
+        next
+        quarters3
+        ldi     c 9
+        jmp     abit
+done:   quarters3
+        chk     bus 0 +d1
+        jmp     quiet
