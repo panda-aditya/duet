@@ -1,8 +1,10 @@
 # Duet instruction set
 
 A program describes a whole exchange. Each instruction names the **party** that performs it:
-`.A`, `.B` or `.all` (the default). A thread runs the program in one **role**: A, B or monitor.
-The party named acts; everyone else observes the same step. A monitor never acts.
+`.A`, `.B` or `.all` (the default, but not for instructions that drive a pin or take from a queue: those
+need `.A` or `.B`). A thread runs the program in one **role**: A, B or monitor.
+The party named acts; everyone else observes the same step. A monitor computes along with `.all` and
+never drives a pin. A party that has quit is a monitor too.
 
 ## Time
 
@@ -18,7 +20,10 @@ of them share one timeline. Pin changes and samples land exactly at `T`. Whoever
 - An observer that finds the line already at the level it was going to wait for came too late to know when
   the edge was. That sets `LATE` too.
 - So as long as no party is `LATE`, all of them hold the same `T` and the same samples. formal/ checks this.
-- Largest offset: 32767 clocks.
+- Largest offset: 31743 clocks. A thread whose T runs more than 1024 clocks ahead of the clock waits before its
+  next instruction.
+- T never gets more than 16383 clocks old. After a longer wait it follows the clock, and an offset from it counts
+  as `LATE`: use `anc` after a wait.
 - The host gives every thread of a conversation the same `d1`-`d3`, and the same `k` if the program uses
   `k` for more than one party's own business.
 
@@ -36,14 +41,14 @@ Lines are logical (0-3); the host maps each to a physical line.
 | `get.P line [+d] [lsb]` | **all parties** sample the line at T into the stream of P (`sa` or `sb`) and into `bit` | same |
 | `chk line v [+d]` | **all parties**: F = (line at T is not `v`) | same |
 | `offer.P l1=v1 l2=v2` or `l2~` | chooses: F = "my message has ended" | waits for whichever happens first; F=0 for the first, 1 for the second. `l2~` means "l2 differs from the last sampled bit" |
-| `pull.P [nb]` | takes a byte from the host queue into `o`, waiting unless `nb`. After the last byte it yields all 0 (all 1 if tagged restart) and marks the message ended | nothing |
+| `pull.P [nb]` | takes a byte from the host queue into `o`, waiting unless `nb`; with `nb`, F = "there was nothing". After the last byte it yields all 0 (all 1 if tagged restart) and marks the message ended | nothing |
 | `push.P [hi]` | nothing | passes the byte received from P to the host |
 | `anc.P` | T = max(T, now + 8) | nothing |
-| `quit.P` | if F, stop acting and carry on as a silent observer until `clr` | nothing |
+| `quit.P` | if F, let go of all pins and carry on as a monitor, without `push`, until `clr` | nothing |
 | `fault.P`, `clr`, `halt`, `nop` | set the fault flag; reset message state; stop and release pins | |
 | `stream.P ck da db +dN [cpol] [cpha] [lsb]` | clocks bytes, dN per half period, until its message ends | takes the clock as it comes, until the line not named here goes high |
 | `burst.P ck da db +dN [cpol] [cpha] [lsb]` | clocks the number of bits in `c`, 1 to 16 | takes the clock as it comes |
-| `mov add sub and xor` `.P rd rs` | rd = rd op rs | nothing |
+| `mov add sub and xor` `.P rd rs` | rd = rd op rs (`mov`: rd = rs) | nothing |
 | `cmpb.P`, `cmp.P` | F = low bytes, or words, differ | F = 0 |
 | `crc.P rd rs [lsb]` | one CRC step of `rd` with polynomial `rs` and the last sampled bit | nothing |
 | `ldi r imm8`, `ldih r imm8` | all parties: load low byte (clears high), load high byte | same |
@@ -55,15 +60,18 @@ In a `stream` or `burst`, A drives `da` from its `o` and B drives `db`, and all 
 `sa` and `sb`. The burst unit does this on every clock without the program, so a bit can take as little as
 6 clocks. `stream` also moves the bytes: it pulls each party's from its queue and pushes what the others
 said. A controller with nothing to send pauses the clock; a target sends zeros. A frame that ends inside a
-byte sets the fault flag. Every party must reach a burst before the clock's second edge: nothing on the
+byte sets the fault flag. As a `stream` ends, B lets go of its data line. With `lsb`, received bits arrive in the
+top of `sa` and `sb`: read them with `push hi`. Every party must reach a burst before the clock's second edge: nothing on the
 pins can tell one that comes later that it missed a pulse. The programs in fw/ leave time for this
 between the select and the first clock.
 
 Branches: `jmp`, `bf`/`bnf` (F), `b1`/`b0` (last sampled bit), `bsa1`/`bsa0` (bit 0 of `sa`),
 `djnz` (c), `blast`/`bnlast`, `bA`/`bnotA`. **Rule:** a branch that changes the shared conversation
-must test something seen on the wire. `blast`, `bnlast`, `bA`, `bnotA` and `cmp` results are private
+must test something seen on the wire, or something everyone computed from it. `blast`, `bnlast`, `bA`, `bnotA` and `cmp` results are private
 to one party, so those paths must rejoin before the next timed step. The assembler follows which registers
-the parties can disagree on and refuses a program that breaks this rule.
+the parties can disagree on, T included, and refuses a program that breaks this rule. After an edge with a
+timeout T counts as private until the next edge without one, because the party that makes the edge knows nothing
+of the timeout.
 
 ## Assembler directives
 
