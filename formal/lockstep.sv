@@ -21,8 +21,27 @@
 `define HALF 3
 `endif
 module lockstep #(parameter MAXD = 6) (
+`ifdef SIM
+    // lockstep_sim.cpp walks through these instead of leaving them free
+    input wire         restart,
+    input wire [11:0]  arg1, arg2,
+    input wire [2:0]   i_d1, i_d2, i_d3,
+    input wire [5:0]   i_t,
+    input wire [15:0]  i_sa, i_sb, i_c,
+    input wire         i_f,
+    input wire [23:0]  i_pin,
+    input wire [11:0]  i_od,
+    input wire [2:0]   i_end,
+    input wire [8:0]   at1, gap,
+    input wire [3:0]   ext,
+    output reg         legal,
+    output wire        bad, was_late,
+`endif
     input wire clk
 );
+`ifndef SIM
+  wire restart = 1'b0;
+  reg  legal;
   (* anyconst *) wire [11:0] arg1, arg2;
   (* anyconst *) wire [2:0]  i_d1, i_d2, i_d3;
   (* anyconst *) wire [5:0]  i_t;                              // T: 40 clocks ago .. 12 ahead
@@ -33,21 +52,27 @@ module lockstep #(parameter MAXD = 6) (
   (* anyconst *) wire [2:0]  i_end;                            // only the offering party's own counts
   (* anyconst *) wire [8:0]  at1;      // when each party starts the first instruction
   (* anyconst *) wire [8:0]  gap;      // and how long after finishing it starts the second
+  (* anyseq *)   wire [3:0]  ext;      // lines that the outside world holds high, clock by clock
+  always @* assume (legal);
+`endif
 
   reg [7:0]  cyc = 0;
-  always @(posedge clk) if (!(&cyc)) cyc <= cyc + 1'b1;
+  always @(posedge clk) if (restart) cyc <= 0; else if (!(&cyc)) cyc <= cyc + 1'b1;
 
   // ---- time and pins, as in duet_core ----
   // The first clock only loads the starting state; the parties run from cyc 1, when now is 1000.
   // Threads only ever use differences of times, so that number does not matter.
   wire        load = (cyc == 0);
   reg  [15:0] now = 16'd999, nowl = 16'd996;
-  always @(posedge clk) begin now <= now + 16'd1; nowl <= nowl + 16'd1; end
+  always @(posedge clk) if (restart) begin now <= 16'd999; nowl <= 16'd996; end
+                       else begin now <= now + 16'd1; nowl <= nowl + 16'd1; end
   wire [15:0] d1 = {13'd0, i_d1}, d2 = {13'd0, i_d2}, d3 = {13'd0, i_d3}, t0 = 16'd960 + {10'd0, i_t};
   wire [3:0]  op  = (`STEP == 1) ? `OP : (`STEP == 2) ? 4'd6 : 4'd11;
   wire [15:0] ir1 = {op, arg1}, ir2 = {4'd1, arg2};
   wire [3:0]  oe0, oe1, oe2, val0, val1, val2;
-  wire [3:0]  pads  = ~((oe0 & ~val0) | (oe1 & ~val1) | (oe2 & ~val2));       // pulled up
+  // Pulled up. While the parties only sample, a device outside may do anything to the lines.
+  wire        world = (`STEP == 1) && (op == 4'd4 || op == 4'd5);
+  wire [3:0]  pads  = ~((oe0 & ~val0) | (oe1 & ~val1) | (oe2 & ~val2) | (world ? ~ext : 4'd0));
   wire [3:0]  pads0 = ~((i_pin[7:4] & ~i_pin[3:0]) | (i_pin[15:12] & ~i_pin[11:8]));
   reg  [15:0] s1, s2;
   always @(posedge clk) begin
@@ -64,8 +89,10 @@ module lockstep #(parameter MAXD = 6) (
     reg [2:0] wt = 3'd0;
     assign en[g]   = !busy[g] && (cnt == 0 ? cyc == 8'd1 + {5'd0, at1[3*g +: 3]} : cnt < LAST && wt == gap[3*g +: 3]);
     always @(posedge clk) begin
-      if (en[g]) cnt <= cnt + 1'b1;
-      if (cnt == 1 && !busy[g] && !en[g]) wt <= wt + 1'b1;
+      if (restart) begin cnt <= 2'd0; wt <= 3'd0; end else begin
+        if (en[g]) cnt <= cnt + 1'b1;
+        if (cnt == 1 && !busy[g] && !en[g]) wt <= wt + 1'b1;
+      end
     end
     assign idle[g] = !busy[g] && cnt == LAST;
     duet_thread u (.clk(clk), .rst_n(1'b1), .now(now), .nowl(nowl), .lines(s2),
@@ -84,68 +111,86 @@ module lockstep #(parameter MAXD = 6) (
   // ---- the step ----
   wire [1:0] who = ir1[11:10];
   wire [1:0] ln  = ir1[9:8];
-  always @* begin
-    assume (i_d1 <= MAXD && i_d2 <= MAXD && i_d3 <= MAXD && i_t <= 6'd52);
-    assume (at1[2:0] == 0 || at1[5:3] == 0 || at1[8:6] == 0);            // the first one starts at 0
-  end
-
   wire who_a = who == 2'd0, who_b = who == 2'd1;
   wire ended0 = i_end[who_b];
   // the lines that the other party pulls low or drives, to start with
   wire [3:0] other = (`STEP == 3 ? ir1[10] : who_b) ? i_pin[7:4] : i_pin[15:12];
-  generate if (`STEP == 1) begin
-    always @* begin
-      if (op != 4'd5) assume (who_a || who_b);
+  wire [1:0] ln2 = ir1[7:6];                                              // an offer's second line
+  // a burst: its half period, and when its clock's first and second edges come
+  wire [2:0] half   = ir1[7:6] == 2'd1 ? i_d1 : ir1[7:6] == 2'd2 ? i_d2 : i_d3;
+  wire [2:0] atc    = ir1[10] ? at1[5:3] : at1[2:0];                      // the clocking party starts
+  wire [6:0] ahead  = i_t > 6'd40 ? i_t - 6'd40 : 7'd0;
+  wire [6:0] first  = ahead > {4'd0, atc} ? ahead : {4'd0, atc};
+  wire [6:0] second = first + {3'd0, half, 1'b0};
+  reg  [3:0] ext_q = 4'hF;
+  always @(posedge clk) ext_q <= load || restart ? 4'hF : ext;
+
+  // The situations that the claim is about
+  always @* begin
+    legal = i_d1 <= MAXD && i_d2 <= MAXD && i_d3 <= MAXD && i_t <= 6'd52;
+    if (at1[2:0] != 0 && at1[5:3] != 0 && at1[8:6] != 0) legal = 1'b0;     // the first one starts at 0
+    if (`STEP == 1) begin
+      if (op != 4'd5 && !(who_a || who_b)) legal = 1'b0;
       if (op == 4'd1) begin
-        assume (ir1[3:2] == 2'd0);                                         // no timeout
-        assume (pads0[ln] == !ir1[5]);                                     // it is an edge
-        assume (!other[ln]);                                               // and the party's own to make
+        if (ir1[3:2] != 2'd0) legal = 1'b0;                                // no timeout
+        if (pads0[ln] == ir1[5]) legal = 1'b0;                             // it is an edge
+        if (other[ln]) legal = 1'b0;                                       // and the party's own to make
       end
-    end
-  end else if (`STEP == 2) begin
-    wire [1:0] ln2 = ir1[7:6];
-    always @* begin
-      assume ((who_a || who_b) && !ir1[3] && ln != ln2);
-      assume (ir2[11:10] == who && ir2[3:2] == 2'd0);
-      assume (ir2[9:8] == (ended0 ? ln2 : ln) && ir2[5] == (ended0 ? ir1[4] : ir1[5]));
-      assume (pads0[ln] == !ir1[5] && pads0[ln2] == !ir1[4]);
-      assume (!other[ln] && !other[ln2]);
-    end
-  end else begin
-    wire [2:0] half   = ir1[7:6] == 2'd1 ? i_d1 : ir1[7:6] == 2'd2 ? i_d2 : i_d3;
-    wire [2:0] atc    = ir1[10] ? at1[5:3] : at1[2:0];                    // the clocking party starts
-    wire [6:0] ahead  = i_t > 6'd40 ? i_t - 6'd40 : 7'd0;
-    wire [6:0] first  = ahead > atc ? ahead : {4'd0, atc};
-    wire [6:0] second = first + {3'd0, half, 1'b0};
-    always @* begin
-      assume (ir1[7:6] != 2'd0 && half >= `HALF);
+      // Without an offset a sample is taken "as soon as possible", by each party in its own time.
+      // They can only agree if the line holds still.
+      if (world && ir1[7:6] == 2'd0 && ext != ext_q) legal = 1'b0;
+    end else if (`STEP == 2) begin
+      if (!(who_a || who_b) || ir1[3] || ln == ln2) legal = 1'b0;
+      if (ir2[11:10] != who || ir2[3:2] != 2'd0) legal = 1'b0;
+      if (ir2[9:8] != (ended0 ? ln2 : ln) || ir2[5] != (ended0 ? ir1[4] : ir1[5])) legal = 1'b0;
+      if (pads0[ln] == ir1[5] || pads0[ln2] == ir1[4]) legal = 1'b0;
+      if (other[ln] || other[ln2]) legal = 1'b0;
+    end else begin
+      if (ir1[7:6] == 2'd0 || half < `HALF) legal = 1'b0;
       // Whoever arrives after the clock's second edge has missed a pulse, and nothing on the pins can
       // tell it so. Firmware must see to this: T far enough ahead, as `anc` before the select does.
-      assume (at1[2:0] <= second && at1[5:3] <= second && at1[8:6] <= second);
-      assume (ln != ir1[4:3] && ln != ir1[2:1]);
-      assume (i_c >= 16'd1 && i_c <= 16'd3);
-      assume (pads0[ln] == !ir1[5] && !other[ln]);
+      if ({4'd0, at1[2:0]} > second || {4'd0, at1[5:3]} > second || {4'd0, at1[8:6]} > second) legal = 1'b0;
+      if (ln == ir1[4:3] || ln == ir1[2:1]) legal = 1'b0;
+      if (i_c < 16'd1 || i_c > 16'd3) legal = 1'b0;
+      if (pads0[ln] == ir1[5] || other[ln]) legal = 1'b0;
     end
-  end endgenerate
+`ifdef CASE_T
+    // one case of several, to prove them side by side
+    if (i_t != `CASE_T) legal = 1'b0;                                      // 0 to 52: T at the start
+`endif
+`ifdef CASE_AT
+    // when the acting party (in a burst, the one with the clock) starts, 0 to 7
+    if (((`STEP == 3 ? ir1[10] : who_b) ? at1[5:3] : at1[2:0]) != `CASE_AT) legal = 1'b0;
+`endif
+  end
 
   // ---- the claim ----
   reg drove = 1'b0;
-  always @(posedge clk) if (!load && oe2 != 4'd0) drove <= 1'b1;
+  always @(posedge clk) if (restart) drove <= 1'b0; else if (!load && oe2 != 4'd0) drove <= 1'b1;
   wire all = &idle;
-  always @* if (cyc == `DONE_BY && late == 3'd0) begin
-    same_t:  assert (p[0].k_t == p[1].k_t && p[0].k_t == p[2].k_t);
-    same_sa: assert (p[0].k_sa == p[1].k_sa && p[0].k_sa == p[2].k_sa);
-    same_sb: assert (p[0].k_sb == p[1].k_sb && p[0].k_sb == p[2].k_sb);
-    same_f:  assert (p[0].k_f == p[1].k_f && p[0].k_f == p[2].k_f);
+  wire same_t  = p[0].k_t  == p[1].k_t  && p[0].k_t  == p[2].k_t;
+  wire same_sa = p[0].k_sa == p[1].k_sa && p[0].k_sa == p[2].k_sa;
+  wire same_sb = p[0].k_sb == p[1].k_sb && p[0].k_sb == p[2].k_sb;
+  wire same_f  = p[0].k_f  == p[1].k_f  && p[0].k_f  == p[2].k_f;
+`ifdef SIM
+  assign was_late = late != 3'd0;
+  assign bad = cyc == `DONE_BY && (!all || drove || (!was_late && !(same_t && same_sa && same_sb && same_f)));
+`else
+  always @* if (cyc == `DONE_BY) begin
+    if (late == 3'd0) begin
+      t_agrees:  assert (same_t);
+      sa_agrees: assert (same_sa);
+      sb_agrees: assert (same_sb);
+      f_agrees:  assert (same_f);
+    end
+    done: assert (all);                                                    // it always finishes
+    mute: assert (!drove);                                                 // a monitor never drives
   end
-  // it always finishes
-  always @* if (cyc == `DONE_BY) done: assert (all);
-  // a monitor never drives
-  always @* if (cyc == `DONE_BY) mute: assert (!drove);
 
   always @* begin
     c_ok:   cover (all && late == 3'd0 && cyc > 4);
     c_edge: cover (all && late == 3'd0 && op == 4'd1 && ir1[7:6] != 0 && who_b);
     c_late: cover (all && late != 3'd0);
   end
+`endif
 endmodule

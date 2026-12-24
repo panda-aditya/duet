@@ -1,0 +1,42 @@
+#!/bin/bash
+# Do the proofs notice bugs? Plant one bug at a time in a copy of the RTL: each must make its proof fail.
+# Needs sby and verilator on the PATH. Usage: formal/mutants.sh [jobs] [only names matching this]        SPDX-License-Identifier: Apache-2.0
+export ROOT=$(cd "$(dirname "$0")/.." && pwd) OUT=${OUT:-$(mktemp -d)}
+one() {
+  IFS='|' read -r name file from to proof task narrow <<< "$1"
+  d=$OUT/$name; mkdir -p "$d/formal"; cp -r "$ROOT/src" "$d/"; cp "$ROOT"/formal/*.s[vb]* "$d/formal/"
+  F="$from" T="$to" python3 - "$d/src/$file" <<'PY' || { echo "BROKEN   $name: its text is not in $file exactly once"; exit 0; }
+import os, sys
+p = sys.argv[1]; s = open(p, newline="").read(); f, t = (os.environ[k].replace("\\n", "\n") for k in "FT")
+if s.count(f) != 1: sys.exit(1)
+open(p, "w", newline="").write(s.replace(f, t))
+PY
+  if [ "$proof" = sim ]; then
+    r=$(SRC=$d/src OUT=$d/sim ONLY=$task "$ROOT/formal/lockstep_sim.sh" 2 1 | tail -1)
+    [[ $r == *FAILED* ]] && echo "caught   $name  (simulation, $r)" || echo "MISSED   $name  (simulation, $r)"; exit 0
+  fi
+  # one counterexample is enough, so look in one corner of the starting states
+  [ -n "$narrow" ] && sed -i "s/^.script.$/&\nverilog_defines $narrow/" "$d/formal/$proof.sby"
+  cd "$d/formal" && timeout "${LIMIT:-300}" sby -f "$proof.sby" "$task" > log 2>&1
+  why=$(grep -aoE 'failed assertion [^ ]+|Assert failed in [^ ]+: [^ ]+' log | head -1)
+  if grep -aq 'DONE (FAIL' log; then echo "caught   $name  ($proof $task${why:+; $why})"
+  elif grep -aq 'DONE (UNKNOWN' log; then echo "caught   $name  ($proof $task; no longer provable)"
+  else echo "MISSED   $name  ($proof $task: $(grep -ao 'DONE (.*' log || echo 'no answer in time'))"; fi
+}
+export -f one
+grep -E "^[^|]*(${2:-.})" << 'LIST' | xargs -P"${1:-2}" -d '\n' -I{} bash -c 'one "$1"' _ {}
+wrong_slot|duet_core.v|.x_en(live[1] && xslot == i)|.x_en(live[1] && (i == 0 ? xslot <= 1 : xslot == i))|isolation|prove
+shared_flags|duet_core.v|.clr_flags(clr_we && sel)|.clr_flags(clr_we)|isolation|prove
+shared_queue|duet_core.v|.push(tx_we && sel)|.push(tx_we)|isolation|prove
+missed_edge_silent|duet_thread.v|if (missed) late <= 1'b1;\n          end else if (tmo)|end else if (tmo)|lockstep|edge_a|-DCASE_T=38 -DCASE_AT=0
+edge_keeps_planned_time|duet_thread.v|if (chk) t <= now;      // an edge|if (1'b0) t <= now;      // an edge|lockstep|edge_a|-DCASE_T=30 -DCASE_AT=2
+late_sample_silent|duet_thread.v|if (fresh && hard && d_nowl != 0) late <= 1'b1;|if (1'b0) late <= 1'b1;|sim|get
+input_delay_forgotten|duet_thread.v|K_WAIT: if (hit1) begin\n            t <= nowl;|K_WAIT: if (hit1) begin t <= now;|lockstep|edge_a|-DCASE_T=41 -DCASE_AT=0
+observer_skips_offset|duet_thread.v|t <= t_next; v <= put_bit;|t <= acts ? t_next : t; v <= put_bit;|lockstep|put_a
+monitor_drives|duet_thread.v|t <= t_next; rel <= ir[4];\n            if (acts)|t <= t_next; rel <= ir[4]; if (acts + role[1])|lockstep|set_a
+burst_starts_late_silent|duet_thread.v|if (!bclk && lck == blead) late <= 1'b1;|if (1'b0) late <= 1'b1;|sim|burst
+burst_forgets_input_delay|duet_thread.v|t <= bclk ? now : nowl; tgt|t <= now; tgt|sim|burst
+offer_missed_silent|duet_thread.v|t <= nowl; busy <= 1'b0; synced <= 1'b1; f <= !hit1;\n            if (missed) late <= 1'b1;|t <= nowl; busy <= 1'b0; synced <= 1'b1; f <= !hit1;|sim|offer
+offer_waits_twice|duet_thread.v|end else if (synced) synced <= 1'b0;|end else if (1'b0) synced <= 1'b0;|sim|offer
+LIST
+echo "copies and logs: $OUT"
