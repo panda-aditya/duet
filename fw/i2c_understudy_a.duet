@@ -104,6 +104,10 @@ cond:   b1      again           ; it was high, so it fell: repeated START
         jmp     idle
 again:  edge.A  sda 0 +d2
         clr
+        ldi     x 1
+        ldi     y 0
+        cmp.A   x y
+        quit.A                  ; stand by, as above: `clr` has ended that
         pull.A
         anc.A
         edge.A  scl 0 +d2

@@ -4,6 +4,7 @@
 ; K holds the target's address << 1. d1 = quarter period, d2 = half period, d3 = data setup when stretching.
 ; d1 + d3 after the clock falls the controller must have let go of its last bit; the understudy pulls the line
 ; low at most 32 clocks later, and the clock may rise then. Open drain (od = 0b0011).
+; It can't tell a dead target from one that refuses (NACK), and acknowledges for both: use it for targets that never refuse.
 ; It can't hide a target that dies while it pulls the data line low: with the clock high, that is a STOP.
 ; Otherwise as in fw/i2c.duet.
 .line scl 0

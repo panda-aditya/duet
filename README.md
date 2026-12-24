@@ -21,16 +21,17 @@ bit:    put.B   miso            ; the target presents a bit
 Start a thread as A and it is the SPI controller. Start another as B from the same words and it is
 the target. Start a third as a monitor and it reports both directions without touching the bus.
 
-**The understudy.** A silent monitor knows as much as the parties do, so it can become one of them in the middle of a message.
-Unplug an I2C target and a listening thread gives the very acknowledge that went missing: the controller never notices. Unplug a
-controller that left the bus stuck, and a listening thread sends exactly the clocks that the target still waits for.
+**The understudy.** A thread that plays a party in silence knows as much as that party does, so it can take over in the middle of a message.
+Unplug an I2C target during a write and its understudy gives the very acknowledge that went missing: the controller never notices. Unplug a
+controller that left the bus stuck, and its understudy sends exactly the clocks that the target still waits for, then a STOP.
+An acknowledge that is missing looks the same whether the target is dead or refuses, so it is for targets that never refuse.
 
 | Program | Words | Tested against |
 |---|---|---|
 | [uart](fw/uart.duet) | 17 | senders and a listener 3% off speed |
 | [spi](fw/spi.duet), [spi_fast](fw/spi_fast.duet) | 26, 13 | a reference target at 10 MHz and controller at 7.5 MHz, in all four modes |
 | [i2c](fw/i2c.duet) | 91 | a reference controller and target: repeated START, stretching, NACK |
-| [i2c_understudy_b](fw/i2c_understudy_b.duet), [_a](fw/i2c_understudy_a.duet) | 109, 107 | a target and a controller that lose power at many different moments |
+| [i2c_understudy_b](fw/i2c_understudy_b.duet), [_a](fw/i2c_understudy_a.duet) | 109, 111 | a target and a controller that lose power at many different moments |
 | [can](fw/can.duet) | 314 | a reference node 0.1% off speed: stuffing, CRC, arbitration, 125 and 250 kbit/s |
 | [onewire](fw/onewire.duet) | 51 | a reference master and ROM part |
 | [ps2](fw/ps2.duet) | 50 | a reference keyboard and host |
@@ -43,9 +44,9 @@ controller that left the bus stuck, and a listening thread sends exactly the clo
 | [hdlc](fw/hdlc.duet) | 12 | a reference node: flags, also shared ones, stuffing, NRZI, CRC, aborts |
 | [bits](fw/bits.duet) | 18 | a shift register: words of 1 to 8 bits at 7.5 MHz |
 
-WS2812 and DALI were written after the hardware was finished, to see whether it can do what nobody planned for.
+WS2812 and DALI were written with the hardware frozen, to see whether it can do what nobody planned for. The frame unit, for USB and HDLC, came later.
 
-The reference devices in [test/models.py](test/models.py) are plain Python and share nothing with the programs.
+The reference devices in [test/models.py](test/models.py) are plain Python, written from the protocols' specifications, and share no code with the programs. They have the same author.
 
 - [Instruction set](docs/isa.md) · [Datasheet](docs/info.md) · [Where the project stands](docs/HANDOFF.md)
 

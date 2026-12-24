@@ -43,6 +43,7 @@ module duet_thread (
     output wire        tx_pop,
     input  wire        tx_whole,      // the queue holds the end of a message, or is full
     input  wire        rx_full,
+    input  wire        rx_tight,      // room for one word at most
     output wire        rx_push,
     output wire [9:0]  rx_data,
     // pins
@@ -160,7 +161,9 @@ module duet_thread (
   wire   deliver = (ex && is_push && !muted && (act != role))
                 || (bpusha && !muted && role != 2'd0) || (bpushb && !muted && role != 2'd1)
                 || (busy && cst && cpush && !muted && role != {1'b0, cparty} && !(cquiet && talks));
-  assign rx_push = deliver && !rx_full;
+  // A frame leaves the last place free, for what the program pushes about it: whoever acknowledges a frame can still say so.
+  wire        rx_no   = (busy && cst) ? rx_tight : rx_full;
+  assign rx_push = deliver && !rx_no;
   wire        s_b   = busy ? bpushb : act[0];
   wire [15:0] s_sel = s_b ? sb : sa;
   assign rx_data = {busy && cst && cpfirst, (busy && cst) ? cparty : s_b,
@@ -352,7 +355,9 @@ module duet_thread (
           end
           // ---- receiving: the start, and giving up ----
           cpush <= 1'b0; if (fresh) cwide <= cover_;
-          if (cpush && deliver && rx_full) begin ovf <= 1'b1; cbad <= 1'b1; end      // lost: don't accept the frame
+          if (cpush && deliver && rx_no) begin ovf <= 1'b1; cbad <= 1'b1; end      // lost: don't accept the frame
+          // the others may be past a sync that we have not seen, or may have given up
+          if (fresh && cover_ && tosel != 2'd0 && !csend && !cflag) late <= 1'b1;
           if (clstn && !crun) begin
             // a sender listens from its first bit on
             if ((csend ? !cfirst : duel) && (cflag || !l1)) begin        // flags are found at any time, a sync only from idle
@@ -498,6 +503,7 @@ module duet_thread (
           if (!clstn && cfull) begin crun <= 1'b0; clost <= 1'b1; end      // the program is not back in time
         end
       end
+      if (csamp && cpair && l1 && l2 && !chunt) cbad <= 1'b1;      // nobody sends that
       if (ctake) begin
         sa <= sa_c; rn <= rn + 3'd1;
         if (cany || cflag) x <= {1'b0, x[15:1]} ^ ((x[0] ^ cbit_r) ? y : 16'd0);
