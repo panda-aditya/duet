@@ -48,9 +48,10 @@ endif
 
 # Gates simulate some 30 times slower: all tests would take a day in one process, and GitHub stops a job after 6 hours.
 # So this is one or two tests of each kind, unless a filter is given. All of them: GL_ALL=yes (docs/HANDOFF.md, Layout).
+# Cocotb's makefile hands the filter to the shell as it stands, hence the quotes.
 ifeq ($(GATES),yes)
 ifeq ($(COCOTB_TEST_FILTER)$(GL_ALL),)
-export COCOTB_TEST_FILTER := \.(host_port|uart_all_roles|uart_from_outside|spi_target|spi_fast_all_roles|i2c_all_roles|onewire_device|full_transmit_queue|usb_line_full_speed|usb_data_without_room|hdlc_fast)$$
+export COCOTB_TEST_FILTER := '\.(host_port|uart_all_roles|uart_from_outside|spi_target|spi_fast_all_roles|i2c_all_roles|onewire_device|full_transmit_queue|usb_line_full_speed|usb_data_without_room|hdlc_fast)$$'
 endif
 endif
 
