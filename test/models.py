@@ -123,6 +123,65 @@ class I2cTarget:
             self.ptr = self.ptr + 1 & 255; self.pull = True
 
 
+class I2cController:
+    """Runs messages, joined by repeated STARTs and ended by a STOP. Each is (address byte, data to
+    write or number of bytes to read). Waits for a stretched clock. Notes ACKs and what it reads."""
+    def __init__(self, scl, sda, quarter, messages, start):
+        self.pin, self.q, self.messages, self.start = (scl, sda), quarter, messages, start
+        self.out, self.acks, self.got, self.done = [1, 1], [], [], False
+        self.script = self.run()
+
+    def step(self, n, pads, drive):
+        self.scl, self.sda = pads >> self.pin[0] & 1, pads >> self.pin[1] & 1
+        if n >= self.start: next(self.script, None)
+        for pin, v in zip(self.pin, self.out):
+            if not v: drive(pin, 0)                              # open drain
+
+    def wait(self, n):
+        for _ in range(n): yield
+
+    def bit(self, v):
+        yield from self.wait(self.q)
+        self.out[1] = v
+        yield from self.wait(self.q)
+        yield from self.rise()
+        got = self.sda
+        yield from self.wait(self.q)
+        self.out[0] = 0
+        return got
+
+    def rise(self):
+        self.out[0] = 1; yield
+        while not self.scl: yield
+        yield from self.wait(self.q)
+
+    def byte(self, v, ack):
+        r = 0
+        for i in range(7, -1, -1): r = r << 1 | (yield from self.bit(v >> i & 1))
+        return r, (yield from self.bit(ack))
+
+    def run(self):
+        for i, (addr, body) in enumerate(self.messages):
+            if i:                                                # repeated START
+                yield from self.wait(self.q); self.out[1] = 1
+                yield from self.wait(self.q); yield from self.rise()
+            self.out[1] = 0; yield from self.wait(2 * self.q); self.out[0] = 0
+            _, nack = yield from self.byte(addr, 1)
+            self.acks.append(1 - nack)
+            if nack: continue
+            if addr & 1:
+                for j in range(body):
+                    v, _ = yield from self.byte(0xFF, int(j == body - 1))
+                    self.got.append(v)
+            else:
+                for v in body:
+                    _, nack = yield from self.byte(v, 1)
+                    self.acks.append(1 - nack)
+        yield from self.wait(self.q); self.out[1] = 0
+        yield from self.wait(self.q); yield from self.rise()
+        self.out[1] = 1; self.done = True
+
+
 class I2cTiming:
     """Bus timing checker: SDA must be stable while SCL is high except for START/STOP."""
     def __init__(self, scl, sda):
