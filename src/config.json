@@ -41,6 +41,8 @@
   "MAX_TRANSITION_CONSTRAINT": 1.0,
   "//": "Repair again once the routes are known: without these two the slow corner misses 60 MHz by 1 ns.",
   "RUN_POST_GRT_DESIGN_REPAIR": true,
+  "//": "Leave room for the detours of the detailed router: with the default of 10, one edge came out just over the 2.5 ns allowed.",
+  "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 45,
   "RUN_POST_GRT_RESIZER_TIMING": true,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",

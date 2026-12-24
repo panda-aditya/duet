@@ -1,4 +1,4 @@
-# Handoff, 24 December 2026
+# Handoff, 25 December 2026
 
 ## Start here
 
@@ -99,21 +99,28 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 
 ## Layout
 
-**The design with the frame unit**, commit 4b383e4, built here on 25 Dec with the official LibreLane 3.1.0 image and cell library. It is clean at 60 MHz in every corner.
-Tiny Tapeout's own build and precheck of it: GitHub run 51649892760, result still to be entered here.
+**The design with the frame unit**, commit 4b383e4, **passes Tiny Tapeout's own build and all ten checks of its precheck**: GitHub run 51649892760, 25 Dec.
+Clean at 60 MHz in every corner. LibreLane 3.1.0 run on our own computer gives the same netlist, byte for byte.
 
-| | |
-|---|---|
-| Setup slack at 60 MHz | slow +0.45 ns, typical +6.4, fast +9.7 |
-| Hold slack | slow +0.53 ns, typical +0.23, fast +0.05 |
-| Routing, LVS, antennas, load | clean; all shapes on VPWR and VGND connected; IR drop below 0.3 mV |
-| Slowest edge | 2.5016 ns at one pin in the slow corner, where the library allows 2.5; 122 pins there miss our own 1 ns target |
-| Area | 53% of the core, memory included |
+| | 4b383e4, official | with `GRT_DESIGN_REPAIR_MAX_SLEW_PCT` 45, built here |
+|---|---|---|
+| Setup slack at 60 MHz | slow +0.45 ns, typical +6.4, fast +9.7 | slow +1.19 ns, typical +6.8, fast +9.8 |
+| Hold slack, after 0.25 ns of clock uncertainty | slow +0.53 ns, typical +0.23, fast +0.05 | slow +0.40 ns, typical +0.16, fast +0.02 |
+| Routing, LVS, antennas, load | clean | clean |
+| Power | all shapes on VPWR and VGND connected; IR drop below 0.3 mV | same |
+| Slowest edge, of 2.5 ns allowed | 2.5016 ns, at one pin in the slow corner | 1.71 ns |
+| Pins in the slow corner over our own 1 ns target | 122 | 26 |
+| Pin to pin, with 10 ns for pads and multiplexer | typical 13.9 ns, slow 16.3, up to 17.6 with a heavy load, of a 16.6 ns clock | same |
+| Area, memory included | 53% of the core | 56% |
 
-Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them.
+The slowest edge is on a wire that the detailed router took the long way round (765 um for 165), which the repair before it can't foresee. The setting
+tells that repair to leave more room. It is luck as well: 20 and 30 gave edges of 2.84 and 3.14 ns on other wires. src/config.json now says 45, and the
+official build of that is still to come.
 
-The slowest edge is on a wire that the detailed router took the long way round (765 um for 165), which the repair before it can't foresee. With
-`GRT_DESIGN_REPAIR_MAX_SLEW_PCT` 30 setup rises to +0.93 ns and only 24 pins miss 1 ns, but another wire then takes 3.14 ns.
+The gates of 4b383e4 pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them.
+
+GitHub's `gl_test` job failed on 4b383e4 before it ran a test: cocotb's makefile hands the test filter to the shell without quotes. test/Makefile quotes it now. The job's own steps, Icarus 13 and IHP's cell
+models untouched, run its tests here.
 
 It took synthesis module by module (below), density 50%, and a hold margin of 0.1 ns after global routing: with 0.05, seven paths failed hold by up to 0.036 ns.
 
@@ -216,7 +223,8 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 
 ## Next steps
 
-1. The design with the frame unit is clean in a local layout. Still needed: the official build and precheck, and the gate-level tests. Until then the fallback is what can be submitted: keep `exp/rcgrt`.
+1. The design with the frame unit passes the official build, the precheck and the gate-level tests: it is what to submit. The commit that is submitted needs
+   an official run of its own, so freeze the design first. The fallback stays under the tag `safe-60mhz`.
 2. Improve the design where it helps the entry, from similar designs elsewhere too; credit them and mind their licences. Aditya allowed changes to
    the hardware on 24 Dec. Any such change means tests, proofs and layout again.
 3. **Write-up**, in Aditya's own words, once the design is finished, with the design understood well enough to defend.
