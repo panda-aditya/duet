@@ -1397,7 +1397,7 @@ async def hdlc_shared_flags(dut):
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def hdlc_scraps(dut):
-    """Between flags, less than a byte, or a byte and a bit: never a byte that nobody sent, and the next frame arrives."""
+    """Between flags, less than a byte is nothing; a byte and a bit is a bad frame. The next frame arrives all the same."""
     b = await bench(dut); await b.load("hdlc"); bit = 12; good = [1, 2, 3]
     for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0], (1, bit, 1))
     for scrap, bytes_ in (([0], []), ([0, 0], []), ([1, 0, 1, 0, 1, 0, 1], []), ([1, 0, 0, 0, 0, 0, 0, 0, 1], [1])):
@@ -1405,7 +1405,7 @@ async def hdlc_scraps(dut):
         for t in (1, 2):
             got = []; await drain(b, t, got); await drain(b, t, got)
             assert frames(got) == ([bytes_] if bytes_ else []) + [good + crc_lsb(good, 0x8408)], (scrap, t, got)
-            assert (await b.read(STATUS, 1, t))[0] & (FAULT | LATE | OVF) == FAULT; await b.write(STATUS, [0], t)
+            assert (await b.read(STATUS, 1, t))[0] & (FAULT | LATE | OVF) == (FAULT if bytes_ else 0), scrap; await b.write(STATUS, [0], t)
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
@@ -1436,6 +1436,113 @@ async def frame_gives_up(dut):
             b.devices[:] = [Spike(b.n + 700 + spike)] if spike else []       # `run` takes about 700 clocks
             await b.run(1, B, [2, 1, 3, 4], (300, 20, 1)); await b.clocks(900); s = (await b.read(STATUS, 1, 1))[0]
             assert s & (RUN | FAULT) == FAULT, (kind, spike, hex(s)); await b.write(STATUS, [0], 1)
+
+
+class Wave:
+    """Drives lines through a list of (clocks, levels), then lets go. None: let go."""
+    def __init__(self, pins, at, steps):
+        self.pins, self.plan = pins, []
+        for n, lv in steps: self.plan.append((at, at + n, lv)); at += n
+        self.end = at
+
+    def step(self, n, pads, drive):
+        for a, z, lv in self.plan:
+            if a <= n < z and lv is not None:
+                for p, v in zip(self.pins, lv): drive(p, v)
+
+
+def pair_bits(bits, bit, tail):
+    """A pair's sync and these bits, NRZI but without stuffing, then the tail as it is."""
+    lv, out = 1, []
+    for x in [0] * 7 + [1] + bits: lv = lv if x else 1 - lv; out.append((bit, (lv, 1 - lv)))
+    return out + tail
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_ends_only_as_it_should(dut):
+    """After an ACK: a good end, and what is none. F, and the sampled bit, which only a bus reset may set."""
+    b = await bench(dut); dut.pull_down.value = 2; bit = 20; ack = [0, 1, 0, 0, 1, 0, 1, 1]
+    J, K, SE0, SE1 = (1, 0), (0, 1), (0, 0), (1, 1)
+    await b.asm("frame.B d +d2 nrzi pair\n bnf x\n fault\nx: b1 y\n ldi sa 1\n push.A sa\n halt\ny: ldi sa 2\n push.A sa\n halt")
+    for name, bits, tail, bad, reset in (
+            ("good", ack, [(40, SE0), (20, J)], 0, 0), ("stretched", ack + [1], [(40, SE0), (20, J)], 0, 0),
+            ("one more bit", ack + [0], [(40, SE0), (20, J)], 1, 0), ("two more", ack + [1, 1], [(40, SE0), (20, J)], 1, 0),
+            ("both high", ack, [(20, SE0), (60, SE1)], 1, 0), ("no idle", ack, [(20, SE0), (400, K)], 1, 0),
+            ("abort", ack, [(200, J)], 1, 0), ("held", ack, [(200, K)], 1, 0), ("reset", ack, [(400, SE0), (20, J)], 1, 1),
+            ("no sync", [], [(20, lv) for lv in (J, K) * 8], 1, 0)):
+        await b.run(2, MONITOR, [1, 0], (1, bit, 1)); await b.clocks(60)
+        b.devices[:] = [Wave((0, 1), b.n + 20, pair_bits(bits, bit, tail) if bits else [(20, lv) for lv in (K, J) * 8])]; await b.clocks(1000)
+        s = (await b.read(STATUS, 1, 2))[0]; got = []; await drain(b, 2, got)
+        assert not s & RUN and bool(s & FAULT) == bool(bad) and got[-1] & 255 == 1 + reset, (name, hex(s), got)
+        await b.write(STATUS, [0], 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_sender_on_a_dead_line(dut):
+    """Something holds the line, or both lines of a pair, low while we send: the frame is bad, and the program goes on."""
+    b = await bench(dut); bit = 12
+    for kind, words in (("pair", [0xD2]), ("flag", [1, 2, 3])):
+        for nrzi in ("", "nrzi "):
+            for held in ((5,), (4, 5)):
+                await b.asm(f"frame.A d +d2 {nrzi}{kind} msg\n bnf x\n fault\nx: halt")
+                b.devices[:] = [Wave(held, 0, [(1 << 30, (0,) * len(held))])]
+                await b.write(TX, message(words), 0); await b.run(0, A, [4, 5, 2, 3], (1, bit, 1), od=15); await b.clocks(1500)
+                s = (await b.read(STATUS, 1, 0))[0]
+                assert s & (RUN | FAULT) == FAULT, (kind, nrzi, held, hex(s)); await b.write(STATUS, [0], 0)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_gives_up_among_flags(dut):
+    """A timeout while flags fill the line, or something that is no flag; all parties get the same T, however late they come."""
+    b = await bench(dut); bit = 12
+    await b.asm("edge.A ck 0\n mov c k\nw: djnz w\n frame.A d +d2 nrzi flag msg to\n bnf x\n fault\nx: mov sa t\n push.A sa\n halt")
+    for name, bits in (("flags", [0, 1, 1, 1, 1, 1, 1, 0] * 30), ("zeros", [0] * 240), ("idle", [1] * 240)):
+        lv, wave = 1, []
+        for x in bits: lv = lv if x else 1 - lv; wave.append((bit, (lv,)))
+        for t, role, k in ((1, B, 1), (2, B, 9), (3, MONITOR, 40)): await b.run(t, role, [1, 0], (300, bit, 1), k=k)
+        await b.clocks(100); b.devices[:] = [Low(1, 1, b.n + 50), Wave((0,), b.n, wave)]; await b.clocks(2500); ts = []
+        for t in (1, 2, 3):
+            s = (await b.read(STATUS, 1, t))[0]; got = []; await drain(b, t, got); ts += [w & 255 for w in got]
+            assert s & (RUN | FAULT | LATE) == FAULT, (name, t, hex(s)); await b.write(STATUS, [0], t)
+        assert len(ts) == 3 and len(set(ts)) == 1, (name, ts)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_queued_messages(dut):
+    """Two messages in the sender's queue go out close together: nobody takes the gap for a frame."""
+    for bit in (6, 9, 12, 25, 40):
+        b = await bench(dut); await b.load("hdlc")
+        for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0], (1, bit, 1))
+        sent = [[1, 2], [0xFF, 0x7E, 3], [9, 8]]; await b.write(TX, [w for m in sent for w in message(m + crc_lsb(m, 0x8408))], 0)
+        await b.clocks(260 * bit)
+        for t in (1, 2):
+            got = []
+            for _ in range(4): await drain(b, t, got)
+            assert frames(got) == [m + crc_lsb(m, 0x8408) for m in sent], (bit, t, got); await b.clean(t)
+        await b.clean(0)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_missed_frame_is_forgotten_elsewhere(dut):
+    """A frame was missed on one line. Then the program listens to another line, and is in time there: not LATE."""
+    b = await bench(dut); bit = 12
+    await b.asm("frame.A d +d2 nrzi flag msg\n ldi c 60\nw: djnz w\n edge.A q 0\n frame.A ck +d2 nrzi flag msg\n halt")
+    await b.run(1, B, [1, 0, 2], (1, bit, 1)); await b.write(STATUS, [0], 1)
+    first = HdlcNode(0, bit, [[1, 2], [3, 4]], b.n + 100, flags=1); end = b.n + 100 + bit * len(first.wave)
+    b.devices[:] = [first, Wave((2,), end + 50, [(60, (0,))]), HdlcNode(1, bit, [[5, 6]], end + 200)]; await b.clocks(end + 200 + 100 * bit - b.n)
+    s = (await b.read(STATUS, 1, 1))[0]; got = []; await drain(b, 1, got)
+    assert not s & (RUN | LATE) and [f[0] for f in frames(got)] == [1, 5], (hex(s), got)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_reset_instead_of_data(dut):
+    """The bus is reset between a token and its data. The microcontroller still hears of it."""
+    b = await bench(dut); await b.load("usb"); dut.pull_down.value = 2
+    for bit in (40, 5):
+        host = UsbWire(0, 1, bit); b.devices[:] = [host]; await b.run(1, B, [0, 1], (100 * bit, bit, 1), k=usb_key(5, 2))
+        await b.clocks(100); assert not (await b.read(STATUS, 1, 1))[0] & FAULT
+        host.send(usb_token(OUT, 5, 2)); await b.clocks(60 * bit); b.devices.append(Low(0, 1, b.n + 30 * bit)); await b.clocks(45 * bit)
+        s = (await b.read(STATUS, 1, 1))[0]; assert s & (RUN | FAULT) == RUN | FAULT, hex(s); await b.write(STATUS, [0], 1)
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")

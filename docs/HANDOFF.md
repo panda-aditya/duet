@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=87 PASS=87; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=93 PASS=93; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -139,6 +139,10 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
   a stop in mid-byte left a byte behind; a byte that came just as the queue ran dry was lost; a sender could take earlier noise for its own frame, and
   waited up to 32768 clocks too long for a late message; data that found no room was acknowledged; the assembler missed three ways to part.
   Stopping a running thread now empties its transmit queue. Tests: `frame_*`, `usb_*`, `hdlc_*`; all but a few of the points have one.
+- **Fourth audit**, of that rework: 15 more points, most of them right. In hardware: a sender on a stuck line and a timeout among endless flags never ended;
+  both lines high ended a packet well; an abort looked like a bus reset; the gap between two queued HDLC messages looked like a bad frame; parties that
+  reached a timeout late got another T. In fw/usb.duet: a bus reset between a token and its data went unreported. Each has a test that fails on the
+  hardware before. Not changed, but in docs/isa.md: F is private for a party whose queue overflowed.
 - **Wire capacitance.** The technology LEF gives half of what extraction finds, so the first netlist that routed was
   far too weak (13 ns short in the slow corner). src/config.json now sets the measured value.
 
@@ -148,6 +152,7 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
    USB at full speed: data packets of up to 8 bytes (docs/info.md), and a monitor's queue overflows if the traffic doesn't pause. The
    microcontroller keeps the data toggles and descriptors, queues one IN packet at a time and again if no ACK came, and as a host sends the
    frame starts or keep-alives. The program checks a token's PID and last two bytes, not its length: a token with an extra byte before them passes.
+   What follows an OUT token is taken for data if its CRC is right, whatever its PID.
    No PRE, so no low-speed device behind a full-speed hub. Not tested: isochronous packets, real cables.
 2. Lockstep is proved per step and within bounds (offsets up to 6 clocks, start times within 8). That a whole program stays
    in step is an argument from there, on paper, resting on the assembler's checks. Timeouts, `stream` and queues are only

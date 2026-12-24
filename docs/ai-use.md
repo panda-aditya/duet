@@ -21,4 +21,4 @@ The competition allows AI tools and asks entrants to describe their use.
 - 24 Dec 2026, night: Claude proposed and wrote the frame unit with the USB and HDLC programs, their reference devices, tests, simulation of the
   lockstep claim and planted bugs. That simulation found a bug the tests had missed: the first byte of a USB packet was not stuffed.
 - 24 Dec 2026, third audit: GPT-6.3 Astra reviewed the frame unit and its programs, about 25 points. Claude traced each through the code, found nearly all
-  of them right, redesigned the receiver, and wrote tests for most.
+  of them right, redesigned the receiver, and wrote tests for most. The same model then reviewed the redesign: 15 more points, handled the same way.

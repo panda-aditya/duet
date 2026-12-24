@@ -51,7 +51,7 @@ offer_waits_twice|duet_thread.v|end else if (synced) synced <= 1'b0;|end else if
 frame_sampled_late|duet_thread.v|cph <= ctrans ? chalf :|cph <= ctrans ? bdt[14:0] - 15'd1 :|sim|frame
 frame_keeps_stuffed_bit|duet_thread.v|end else if (rones >= clim) begin|end else if (rones >= clim && rbit) begin|sim|frame
 frame_stuffs_too_late|duet_thread.v|clim   = cflag ? 3'd5 : 3'd6;|clim   = 3'd6;|sim|frame
-frame_end_forgets_input_delay|duet_thread.v|begin\n            cdone <= 1'b1; t <= nowl;|begin\n            cdone <= 1'b1; t <= now;|sim|frame
+frame_end_forgets_input_delay|duet_thread.v|cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= b |cdone <= 1'b1; t <= now; old <= 1'b0; f <= b |sim|frame
 frame_joins_sync_wrongly|duet_thread.v|if (ctrans && chunt && !cflag) cprev <= clast;|;|sim|frame
 frame_monitor_drives|duet_thread.v|csend <= mine;|csend <= mine + role[1];|sim|frame
 frame_loses_its_last_bit|duet_thread.v|chn[0] && rn == 3'd7|1'b0|sim|frame

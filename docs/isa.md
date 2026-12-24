@@ -35,7 +35,7 @@ Lines are logical (0-3); the host maps each to a physical line.
 
 | Instruction | The named party | Everyone else |
 |---|---|---|
-| `edge.P line v [+d] [wired] [to=dN]` | drives `line=v` at T. `wired`: then waits until the line really is `v` | waits for `line=v`, no earlier than T; T becomes the time of the edge. On timeout, F=1 |
+| `edge.P line v [+d] [wired] [to=dN]` | drives `line=v` at T. `wired`: then waits until the line really is `v` | waits for `line=v`, no earlier than T; T becomes the time of the edge. On timeout, F=1 and T is the deadline |
 | `set.P line v [+d]`, `rel.P line [+d]` | drives, or releases, at T | only T moves |
 | `put.P line [src] [+d] [lsb]` | drives the next bit of `o` (or `last`, `f`, `x` bit 0) | only T moves |
 | `get.P line [+d] [lsb]` | **all parties** sample the line at T into the stream of P (`sa` or `sb`) and into `bit` | same |
@@ -87,15 +87,18 @@ Every byte goes to the hosts of the others as it comes, the first of a frame mar
 the other party's host, not a monitor's. Afterwards, for every party:
 
 - T is the moment the pair went idle, or the time of a sample inside the closing flag;
-- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), a first byte that is no PID, timed out, or, for a
-  party that listens, a byte that found its receive queue full. Then `x`, `sa` and `sb` are 0;
+- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), a pair that did not go idle after both lines were
+  low, a first byte that is no PID, or timed out (T is then the deadline). A sender also gets it if it does not hear its own frame end.
+  Then `x`, `sa` and `sb` are 0. F is private in one case: a party that listens and finds its receive queue full gets F and `OVF`, so that it
+  does not acknowledge what its host never got;
 - `sb` holds the first byte of this frame, and above it that of the frame before; `sa` the last 16 bits;
 - `x` is a CRC with polynomial `y`, bits reversed, that started from all 1s. With `pair` it leaves out the first byte. A good
   frame leaves a constant;
 - the sampled bit is 1, with F, after both lines of a pair were low for more than 8 bits: a USB reset. Otherwise a pair leaves 0.
 
-What is no frame at all does not end the instruction: a spike, both lines low for a short time without data (USB's keep-alive), flags
-or scraps of under 7 bits between them. It goes on looking, until the timeout if there is one. A line that is held low holds the instruction as well.
+What is no frame at all does not end the instruction: a spike, both lines low for a short time without data (USB's keep-alive), flags, or
+less than a byte between them. It goes on looking, until the timeout if there is one. A pair held low, or a line that changes faster than the
+bits do, holds the instruction all the same. With `to`, `d1` and two bits together must stay under 16384 clocks.
 
 Whoever starts to listen in the middle of a pair's sync still gets the frame, up to 8 bits after T; later it is `LATE`. The next USB packet may
 come 2 bits after the last, so at 5 clocks per bit there is time for 9 instructions, the next `frame` included.
