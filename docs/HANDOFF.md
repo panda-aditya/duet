@@ -3,9 +3,12 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=102 PASS=102; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=102 PASS=102; about 16 minutes
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
+
+Run it this way, in one process, before every push. Tests run one by one can hide what one leaves behind for the next: on 25 Dec
+`frame_gives_up_among_flags` failed on GitHub only, because an earlier test had left a pull-down on. `Bench.start` clears it now.
 
 ## The competition
 

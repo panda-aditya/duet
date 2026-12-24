@@ -24,6 +24,7 @@ class Bench:
     async def start(self):
         d = self.dut
         d.ena.value, d.ui_in.value, d.ext_oe.value, d.ext_val.value, d.rst_n.value = 1, self.ui, 0, 0, 0
+        d.pull_down.value = 0                                            # the test before may have left it on
         cocotb.start_soon(Clock(d.clk, PERIOD, unit="ns", period_high=8.333).start())
         for _ in range(5): await FallingEdge(d.clk)
         d.rst_n.value = 1
