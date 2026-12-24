@@ -1,0 +1,33 @@
+; SPI mode 0, MSB first, full duplex. A is the controller, B the target.
+; d1 = half a clock period
+.line sck  0
+.line mosi 1
+.line miso 2
+.line cs   3
+
+        set.A   cs 1
+        set.A   sck 0
+idle:   clr
+        pull.A
+        anc.A
+        edge.A  cs 0 +d1        ; select
+        pull.B  nb              ; a target with nothing to say sends zeros
+next:   ldi     c 8
+bit:    put.B   miso
+        put.A   mosi
+        offer.A sck=1 cs=1      ; A chooses: another clock, or the end
+        bf      end
+        edge.A  sck 1 +d1
+        get.A   mosi
+        get.B   miso
+        edge.A  sck 0 +d1
+        djnz    bit
+        push.A
+        push.B
+        pull.B  nb
+        pull.A
+        anc.A                   ; the clock may pause between bytes
+        jmp     next
+end:    edge.A  cs 1 +d1
+        rel.B   miso
+        jmp     idle

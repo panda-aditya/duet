@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+"""System tests: firmware is assembled, loaded through the host port and judged at the pads."""
+import os, pathlib, random, sys
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import FallingEdge, Timer
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from duetasm import assemble                                     # noqa: E402
+from duethost import *                                           # noqa: E402,F403
+from models import *                                             # noqa: E402,F403
+
+GATES = os.environ.get("GATES") == "yes"
+PERIOD = 16.666                                                  # 60 MHz
+
+
+class Bench:
+    def __init__(self, dut):
+        self.dut, self.n, self.devices, self.contention = dut, 0, [], 0
+        self.ui = 0b010
+
+    async def start(self):
+        d = self.dut
+        d.ena.value, d.ui_in.value, d.ext_oe.value, d.ext_val.value, d.rst_n.value = 1, self.ui, 0, 0, 0
+        cocotb.start_soon(Clock(d.clk, PERIOD, unit="ns", period_high=8.333).start())
+        for _ in range(5): await FallingEdge(d.clk)
+        d.rst_n.value = 1
+        cocotb.start_soon(self._world())
+        await self.clocks(5)
+        return self
+
+    async def _world(self):
+        d = self.dut
+        while True:
+            await FallingEdge(d.clk)
+            self.n += 1
+            if not self.devices: continue
+            pads, oe, val = int(d.pads.value), 0, 0
+            self.contention += int(d.contention.value) != 0
+
+            def drive(pin, v):
+                nonlocal oe, val
+                oe |= 1 << pin; val = val & ~(1 << pin) | v << pin
+            for dev in self.devices: dev.step(self.n, pads, drive)
+            d.ext_oe.value, d.ext_val.value = oe, val
+
+    async def clocks(self, n): await Timer(round(n * PERIOD, 3), unit="ns")
+
+    async def xfer(self, words):
+        """One chip-select on the host port; returns the words read back."""
+        out = []
+        self.dut.ui_in.value = 0b000; await self.clocks(4)
+        for w in words:
+            r = 0
+            for i in range(15, -1, -1):
+                m = (w >> i & 1) << 2
+                self.dut.ui_in.value = m; await self.clocks(4)
+                r = r << 1 | int(self.dut.uo_out.value[0])
+                self.dut.ui_in.value = m | 1; await self.clocks(4)
+            out.append(r)
+        self.dut.ui_in.value = 0b000; await self.clocks(4)
+        self.dut.ui_in.value = 0b010; await self.clocks(6)
+        return out
+
+    async def write(self, space, words, t=0, addr=0): await self.xfer([header(1, space, t, addr), *words])
+    async def read(self, space, n, t=0, addr=0):
+        return (await self.xfer([header(0, space, t, addr)] + [0] * (n + 1)))[2:]
+
+    async def load(self, name, origin=0):
+        words, _, _ = assemble((ROOT / "fw" / f"{name}.duet").read_text(), origin)
+        await self.write(PROG, words, addr=origin)
+        return words
+
+    async def run(self, t, role, pins, d=(0, 0, 0), k=0, od=0, pc=0):
+        await self.write(CFG, [pc, pinmap(*pins), *d, k], t, PC)
+        await self.write(CFG, [ctrl(role, od)], t, CTRL)
+
+    async def send(self, t, words):
+        for w in words:
+            while (await self.read(STATUS, 1, t))[0] >> 12 & 7 >= 4: await self.clocks(100)
+            await self.write(TX, [w], t)
+
+    async def recv(self, t, n, limit=40):
+        """n received (stream, byte) pairs."""
+        got = []
+        for _ in range(limit):
+            for w in await self.read(RX, 4, t):
+                if w >> 15: got.append((w >> 8 & 1, w & 255))
+            if len(got) >= n: return got
+            await self.clocks(200)
+        raise AssertionError(f"thread {t}: wanted {n} bytes, got {got}")
+
+    async def clean(self, *threads):
+        for t in threads:
+            s = (await self.read(STATUS, 1, t))[0]
+            assert not s & (FAULT | LATE | OVF), f"thread {t} status {s:#06x}"
+        assert self.contention == 0, "two strong drivers fought over a pin"
+
+    def pc(self, t): return int(self.dut.user_project.core.pcs.value) >> 10 * t & 1023
+
+
+async def bench(dut): return await Bench(dut).start()
+UART_D, UART_BIT = (260, 261, 0), 521                             # 115200 baud
+SPI_D = (30, 0, 0)                                                # 1 MHz
+I2C_D = (40, 80, 15)                                              # 375 kHz, Fast-mode timing
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def host_port(dut):
+    b = await bench(dut)
+    rnd = random.Random(1)
+    data = [rnd.getrandbits(16) for _ in range(40)]
+    await b.write(PROG, data, addr=300)
+    assert await b.read(PROG, 40, addr=300) == data
+    for t in range(4):
+        await b.write(CFG, [5 * t + i for i in range(6)], t, PC)
+    for t in range(4):
+        assert await b.read(CFG, 6, t, PC) == [5 * t + i for i in range(6)]
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def uart_all_roles(dut):
+    """One image, three roles, one pin; an independent receiver agrees."""
+    b = await bench(dut); await b.load("uart")
+    ref = Uart(0, UART_BIT); b.devices.append(ref)
+    for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0], UART_D)
+    data = [0x00, 0xFF, 0x55, 0xA7]
+    await b.send(0, data)
+    assert await b.recv(1, 4) == [(0, x) for x in data]
+    assert await b.recv(2, 4) == [(0, x) for x in data]
+    assert ref.rx == data and ref.errors == 0
+    await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def uart_from_outside(dut):
+    """Listener against transmitters 3% fast and 3% slow, back to back."""
+    b = await bench(dut); await b.load("uart")
+    data = [0x31, 0x80, 0xFE]
+    await b.run(0, B, [0], UART_D); await b.run(1, B, [1], UART_D)
+    b.devices += [Uart(0, UART_BIT * 0.97, data), Uart(1, UART_BIT * 1.03, data)]
+    for t in (0, 1): assert await b.recv(t, 3) == [(0, x) for x in data]
+    await b.clean(0, 1)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_controller(dut):
+    b = await bench(dut); await b.load("spi")
+    dev = SpiTarget(0, 1, 2, 3, [0xC3, 0x5A, 0x01]); b.devices.append(dev)
+    await b.run(0, A, [0, 1, 2, 3], SPI_D)
+    await b.send(0, message([0x9F, 0x00, 0xE7]))
+    assert await b.recv(0, 3) == [(1, 0xC3), (1, 0x5A), (1, 0x01)]
+    await b.clocks(200)
+    assert dev.frames == [[0x9F, 0x00, 0xE7]]
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_target(dut):
+    b = await bench(dut); await b.load("spi")
+    await b.run(0, B, [4, 5, 6, 7], SPI_D)
+    await b.write(TX, [0xB4, 0x2D], 0)
+    dev = SpiController(4, 5, 6, 7, 24, [0x12, 0xEF], b.n + 1000); b.devices.append(dev)
+    assert await b.recv(0, 2) == [(0, 0x12), (0, 0xEF)]
+    assert pack(dev.sampled) == [0xB4, 0x2D]
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_all_roles(dut):
+    b = await bench(dut); await b.load("spi")
+    for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0, 1, 2, 3], SPI_D)
+    down, up = [0xA5, 0x3C, 0x81], [0x0F, 0x77, 0xF1]
+    await b.write(TX, up, 1); await b.write(TX, message(down), 0)
+    assert await b.recv(0, 3) == [(1, x) for x in up]
+    assert await b.recv(1, 3) == [(0, x) for x in down]
+    assert await b.recv(2, 6) == [p for d, u in zip(down, up) for p in ((0, d), (1, u))]
+    await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_controller(dut):
+    """Register write, then pointer write + repeated START + read, against a stretching target."""
+    b = await bench(dut); await b.load("i2c")
+    dev, tim = I2cTarget(0, 1, 0x50, stretch=300), I2cTiming(0, 1); b.devices += [dev, tim]
+    await b.run(0, A, [0, 1], I2C_D, od=3)
+    await b.send(0, message([0xA0, 0x10, 0xDE, 0xAD]))
+    await b.send(0, message([0xA0, 0x10], RESTART) + message([0xA1, 0, 0, 0]))
+    assert await b.recv(0, 3) == [(1, 0xDE), (1, 0xAD), (1, 0x12 * 7 & 255)]
+    await b.clocks(600)
+    assert dev.log == ["S", 0xDE, 0xAD, "P", "S", "S", "P"]
+    # Fast-mode limits at 60 MHz: low 1.3 us, high 0.6 us, data setup 100 ns
+    assert min(tim.low[1:]) >= 78 and min(tim.high[1:]) >= 36 and min(tim.setup[1:]) >= 6
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_nack(dut):
+    """Nobody at the address: fault is raised, STOP is sent, and the next message works."""
+    b = await bench(dut); await b.load("i2c")
+    dev = I2cTarget(0, 1, 0x50); b.devices.append(dev)
+    await b.run(0, A, [0, 1], I2C_D, od=3)
+    await b.send(0, message([0x42, 1, 2]) + message([0xA0, 0x20, 0x99]))
+    await b.clocks(8000)
+    assert dev.log == ["S", "P", "S", 0x99, "P"], dev.log
+    assert (await b.read(STATUS, 1, 0))[0] & FAULT
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_all_roles(dut):
+    """Controller, two targets with different addresses, and a monitor on one bus."""
+    b = await bench(dut); await b.load("i2c")
+    for t, role, k in ((1, B, 0x50 << 1), (2, B, 0x23 << 1), (3, MONITOR, 0), (0, A, 0)):
+        await b.run(t, role, [0, 1], I2C_D, k=k, od=3)
+    await b.send(0, message([0x46, 0x11, 0x22]))
+    assert await b.recv(2, 3) == [(0, 0x46), (0, 0x11), (0, 0x22)]
+    assert await b.recv(3, 3) == [(0, 0x46), (0, 0x11), (0, 0x22)]
+    await b.write(TX, [0x6B, 0x95], 1)
+    await b.send(0, message([0xA1, 0, 0]))
+    assert await b.recv(0, 2) == [(1, 0x6B), (1, 0x95)]
+    assert await b.recv(1, 1) == [(0, 0xA1)]
+    assert await b.recv(3, 3) == [(0, 0xA1), (1, 0x6B), (1, 0x95)]
+    await b.clean(0, 1, 2, 3)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def spi_random(dut):
+    """Random lengths, data and clock periods with all three roles, plus a reference target's view."""
+    b = await bench(dut); await b.load("spi")
+    rnd = random.Random(7)
+    for _ in range(8):
+        half, n = rnd.randint(30, 70), rnd.randint(1, 4)
+        for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0, 1, 2, 3], (half, 0, 0))
+        down, up = ([rnd.getrandbits(8) for _ in range(n)] for _ in "ab")
+        await b.write(TX, up, 1); await b.write(TX, message(down), 0)
+        assert await b.recv(0, n) == [(1, x) for x in up]
+        assert await b.recv(1, n) == [(0, x) for x in down]
+        assert await b.recv(2, 2 * n) == [p for d, u in zip(down, up) for p in ((0, d), (1, u))]
+        await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms", skip=GATES)
+async def roles_agree_on_time(dut):
+    """After every EDGE, all parties hold the same T, to the clock, at the same program address."""
+    for fw, pins, d, od, k, tx in (
+            ("uart", [0], UART_D, 0, 0, [0x35, 0xC2]),
+            ("spi", [0, 1, 2, 3], SPI_D, 0, 0, message([0x6C, 0x93])),
+            ("i2c", [0, 1], I2C_D, 3, 0x50 << 1, message([0xA0, 0x77, 0x18]))):
+        b = await bench(dut); words = await b.load(fw)
+        after_edge = {i + 1 for i, w in enumerate(words) if w >> 12 == 1}
+        for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, pins, d, k, od)
+        th = [dut.user_project.core.th[t].u for t in range(3)]
+        seen, prev = [[], [], []], [(0, 0)] * 3
+        sender = cocotb.start_soon(b.write(TX, tx, 0))          # recording must already be running
+        for _ in range(13000):
+            await FallingEdge(dut.clk)
+            for t in range(3):
+                cur = int(th[t].pc.value), int(th[t].t.value)
+                # an instruction only runs once the event before it has completed
+                if cur[0] != prev[t][0] and prev[t][0] in after_edge: seen[t].append(prev[t])
+                prev[t] = cur
+        await sender
+        dut._log.info(f"{fw}: {len(seen[0])} edges compared")
+        assert len(seen[0]) >= 2 and seen[0] == seen[1] == seen[2], (fw, seen)
+        await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def isolation(dut):
+    """A UART's edges land on the same clocks whether or not three other threads are busy."""
+    traces = []
+    for busy in (False, True):
+        b = await bench(dut); await b.load("uart"); await b.load("spi", 0x100); await b.load("i2c", 0x200)
+        rec = Recorder(1); b.devices.append(rec)
+        if busy:
+            b.devices.append(I2cTarget(6, 7, 0x50))
+            await b.run(1, A, [1, 2, 3, 4], SPI_D, pc=0x100); await b.run(2, B, [1, 2, 3, 4], SPI_D, pc=0x100)
+            await b.run(3, A, [6, 7], I2C_D, od=3, pc=0x200)
+            await b.write(TX, message([1, 2, 3, 4]), 1); await b.write(TX, message([0xA0, 5, 6, 7]), 3)
+        await b.run(0, A, [0], UART_D)
+        await b.write(TX, [0x5A, 0xC6], 0)
+        await b.clocks(12000)
+        edges = [e for e in rec.ev if e[0] > 0]
+        start = next(n for n, v in edges if v == 0)
+        traces.append([(n - start, v) for n, v in edges if n >= start])
+        b.devices.clear()
+    assert traces[0] == traces[1] and len(traces[0]) > 8

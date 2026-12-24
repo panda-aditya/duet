@@ -1,0 +1,60 @@
+# Tiny Tapeout project information
+project:
+  title:        "Duet: one program, every side of the wire"      # Project title
+  author:       "Aditya Panda"      # Your name
+  discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
+  description:  "Protocol emulator whose programs describe a whole conversation; each thread plays one party"      # One line description of what your project does
+  language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
+  clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
+
+  # How many tiles your design occupies? A single tile is about 202x155 uM.
+  tiles: "8x4"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_panda_aditya_duet"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  source_files:
+    - "project.v"
+    - "duet_core.v"
+    - "duet_thread.v"
+    - "duet_host.v"
+    - "sram_bb.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+pinout:
+  # Inputs
+  ui[0]: "host SCK"
+  ui[1]: "host CS_n"
+  ui[2]: "host MOSI"
+  ui[3]: "line 11 (input)"
+  ui[4]: "line 12 (input)"
+  ui[5]: "line 13 (input)"
+  ui[6]: "line 14 (input)"
+  ui[7]: "line 15 (input)"
+
+  # Outputs
+  uo[0]: "host MISO"
+  uo[1]: "IRQ"
+  uo[2]: "line 8 (output)"
+  uo[3]: "line 9 (output)"
+  uo[4]: "line 10 (output)"
+  uo[5]: "thread 0 running"
+  uo[6]: "thread 1 running"
+  uo[7]: "thread 3 running"
+
+  # Bidirectional pins
+  uio[0]: "line 0"
+  uio[1]: "line 1"
+  uio[2]: "line 2"
+  uio[3]: "line 3"
+  uio[4]: "line 4"
+  uio[5]: "line 5"
+  uio[6]: "line 6"
+  uio[7]: "line 7"
+
+# Do not change!
+yaml_version: 6
