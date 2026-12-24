@@ -17,6 +17,9 @@
 
   "//": "The default strategy, for speed, makes a netlist too big to route: Metal3 fills up.",
   "SYNTH_STRATEGY": "AREA 0",
+  "//": "Synthesise each module by itself, then flatten. Flattened first, logic is shared between the four threads, placement",
+  "//": "mixes them, and too many wires cross the middle of the chip (Metal3 overflow 18939 against 113 at density 50).",
+  "SYNTH_HIERARCHY_MODE": "deferred_flatten",
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",

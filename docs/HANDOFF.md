@@ -106,6 +106,8 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 | Pin to pin, with 10 ns for pads and multiplexer | typical 13.4 ns, slow 15.4 ns, up to 18 ns with a heavy load, of a 16.6 ns clock |
 
 It passes Tiny Tapeout's precheck, and so did the same design at 50 MHz (`exp/rc50`, run 51543234810, 1.5 ns to spare). `viewer` fails while the repo is private.
+Its gates pass the 26 tests run on them with `test/gates.sh` (GitHub's own `gl_test` job was too slow to finish and was cancelled). `only_a_and_b_drive` failed at first:
+the test loaded a program over one that was still running. It now stops the thread first.
 
 What it took, in order: density 40% and synthesis for area (routing), the measured wire capacitance (13 ns), and repair after
 global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on setup.
@@ -123,6 +125,9 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
   this: TinyTapeout/ttihp-cmos5l-sram-example issues 1, 3 and 4.
 - **SWD samples B's bits on the falling edge**, not the rising one that changes them.
 - Density 40% and synthesis for area: at 60%, and with synthesis for speed, Metal3 is too full to route.
+- **Each module is synthesised by itself** (`SYNTH_HIERARCHY_MODE`). With the frame unit, density no longer helped: the first global routing left 18,900 to 22,300
+  overflows at 50, 60 and 72%. Flattened first, logic is shared between the threads, so placement mixes them and their wires cross the middle of the chip.
+  Module by module, 113 were left at 50% and 704 at 65%. The fallback had 2,321 and routed clean.
 
 - **Audit, 24 Dec.** An independent review of the whole project gave 31 findings. Fixed in hardware: monitors
   and parties that quit could drive pins; offsets on a T far ahead or far behind fired at the wrong time without `LATE`;
@@ -180,7 +185,7 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 
 ## Next steps
 
-1. Precheck and gate-level tests of the 60 MHz layout (see Layout). It is the fallback: keep `exp/rcgrt`.
+1. A layout of the design with the frame unit: 60 MHz in every corner, precheck, gate-level tests. Until then the fallback is what can be submitted: keep `exp/rcgrt`.
 2. Improve the design where it helps the entry, from similar designs elsewhere too; credit them and mind their licences. Aditya allowed changes to
    the hardware on 24 Dec. Any such change means tests, proofs and layout again.
 3. **Write-up**, in Aditya's own words, once the design is finished, with the design understood well enough to defend.
