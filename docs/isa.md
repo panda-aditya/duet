@@ -48,6 +48,7 @@ Lines are logical (0-3); the host maps each to a physical line.
 | `fault.P`, `clr`, `halt`, `nop` | set the fault flag; reset message state; stop and release pins | |
 | `stream.P ck da db +dN [cpol] [cpha] [lsb]` | clocks bytes, dN per half period, until its message ends | takes the clock as it comes, until the line not named here goes high |
 | `burst.P ck da db +dN [cpol] [cpha] [lsb]` | clocks the number of bits in `c`, 1 to 16 | takes the clock as it comes |
+| `frame.P line +d2\|+d3 pair\|flag [nrzi] [msg [nb]] [to] [quiet]` | sends one frame, see below | receives it |
 | `mov add sub and xor` `.P rd rs` | rd = rd op rs (`mov`: rd = rs) | nothing |
 | `cmpb.P`, `cmp.P` | F = low bytes, or words, differ | F = 0 |
 | `crc.P rd rs [lsb]` | one CRC step of `rd` with polynomial `rs` and the last sampled bit | nothing |
@@ -64,6 +65,34 @@ byte sets the fault flag. As a `stream` ends, B lets go of its data line. With `
 top of `sa` and `sb`: read them with `push hi`. Every party must reach a burst before the clock's second edge: nothing on the
 pins can tell one that comes later that it missed a pulse. The programs in fw/ leave time for this
 between the select and the first clock.
+
+### Frames without a clock line
+
+`frame` sends or receives a whole frame whose clock is in the data: bit stuffing, optional NRZI (a 0 changes the level, a 1
+does not), bytes lsb first. The offset is the length of a bit, at least 4 clocks. The unit runs on every clock, and each
+receiver takes its timing afresh from every change of the line. **All parties receive**, the sender too. There are two framings:
+
+- `pair`: USB's. The line and its neighbour (0 with 1, 2 with 3) carry opposite levels, and the named one idles high.
+  A frame starts with seven 0s and a 1 (sent for you), has a 0 stuffed in after six 1s, and ends with both lines low for
+  two bits and one bit of idle. The sender starts two bits after T, or as soon as it can.
+- `flag`: HDLC's. A frame stands between 01111110 flags, with a 0 stuffed in after five 1s. It needs `msg`.
+
+With `msg` the sender takes one message from its queue, once all of it is there or the queue is full. With `nb` too it
+does not wait: if there is none, it sends the high byte of `o` alone. Without `msg` it always sends just that byte. A message whose
+last word is tagged restart is chained to the next one: they count as there only together. With `to`, F=1 if nothing has
+come `d1` after T; a sender that starts later than that is `LATE`, as is one whose queue runs dry inside a frame.
+
+Every byte goes to the hosts of the others as it comes, the first of a frame marked. `quiet` (only with `pair`) leaves out
+the other party's host, not a monitor's. Afterwards, for every party:
+
+- T is the moment the pair went idle, or the time of a sample inside the closing flag;
+- F says that the frame was bad: cut inside a byte, badly stuffed, empty, or timed out. Then `x` and `sb` are 0;
+- `sb` holds the first byte of this frame, and above it that of the frame before; `sa` the last 16 bits;
+- `x` is a CRC with polynomial `y`, bits reversed, that started from all 1s. With `pair` it leaves out the first byte. With `flag`
+  it has also taken in the first six bits of the closing flag. Either way a good frame leaves a constant.
+
+Whoever starts to listen in the middle of a sync still gets the frame, up to 8 bits after T. The next USB packet may come 2 bits
+after the last, so at 5 clocks per bit there is time for 9 instructions, the next `frame` included. With `flag`, listen before it starts.
 
 Branches: `jmp`, `bf`/`bnf` (F), `b1`/`b0` (last sampled bit), `bsa1`/`bsa0` (bit 0 of `sa`),
 `djnz` (c), `blast`/`bnlast`, `bA`/`bnotA`. **Rule:** a branch that changes the shared conversation
@@ -92,6 +121,7 @@ makes the edge knows nothing of the timeout. It also refuses
 | 15:12 | 11:10 | 9:8 | 7:6 | 5 | 4 | 3:0 | |
 |---|---|---|---|---|---|---|---|
 | 0 | party | | 7:4 = nop, halt, anc, clr, fault, quit | | | | control |
+| 0 | party | line | 7 = 1, 6 = d3 | msg | nrzi | 3 pair, 2 flag (both: pair quiet), 1 nb, 0 to | frame |
 | 1 | party | line | offset | v | wired | 3:2 timeout | edge |
 | 2 | party | line | offset | v | release | | set, rel |
 | 3 | party | line | offset | lsb | 4:3 source | | put |

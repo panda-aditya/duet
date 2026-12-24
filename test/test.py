@@ -84,7 +84,7 @@ class Bench:
 
     async def send(self, t, words):
         for w in words:
-            while (await self.read(STATUS, 1, t))[0] >> 12 & 7 >= 4: await self.clocks(100)
+            while (await self.read(STATUS, 1, t))[0] >> 12 >= 4: await self.clocks(100)
             await self.write(TX, [w], t)
 
     async def recv(self, t, n, limit=40):
@@ -104,7 +104,7 @@ class Bench:
         for _ in range(limit):
             for t in {**feeds, **wants}:
                 s = (await self.read(STATUS, 1, t))[0]
-                room, have = min(4 - (s >> 12 & 7), burst), s >> 8 & 15
+                room, have = min(4 - (s >> 12), burst), s >> 8 & 15
                 if feeds.get(t) and room:
                     await self.write(TX, feeds[t][:room], t); del feeds[t][:room]
                 if t in got and have:
@@ -616,7 +616,7 @@ async def time_that_moved_is_late(dut):
 async def full_receive_queue_takes_a_swap(dut):
     """The host takes a word from the full queue on the very clock on which the next one comes."""
     b = await bench(dut); core, seen = dut.user_project.core, set()
-    await b.asm("ldi c 8\n ldi sa 7\n l: push.A\n djnz l\n edge.A q 0 to=d1\n ldi sa 9\n push.A\n halt")
+    await b.asm("ldi c 16\n ldi sa 7\n l: push.A\n djnz l\n edge.A q 0 to=d1\n ldi sa 9\n push.A\n halt")
     for delay in range(0, 28, 2):                                  # the last word comes before, with and after it
         dut.ext_val.value, dut.ext_oe.value = 4, 4
         await b.run(0, B, [0, 1, 2], (4000, 0, 0)); await b.clocks(150); event = None
@@ -629,9 +629,9 @@ async def full_receive_queue_takes_a_swap(dut):
                 pop, push = int(core.rx_pop.value), int(core.th[0].u.deliver.value)
                 if pop or push: event = event or ("both" if pop and push else "pop" if pop else "push")
         task = cocotb.start_soon(low()); first = (await b.read(RX, 1, 0))[0]; await task
-        s = (await b.read(STATUS, 1, 0))[0]; rest = [w & 255 for w in await b.read(RX, 9, 0) if w >> 15]
+        s = (await b.read(STATUS, 1, 0))[0]; rest = [w & 255 for w in await b.read(RX, 17, 0) if w >> 15]
         fits = event != "push"; seen.add(event)
-        assert first == 0x8007 and bool(s & OVF) != fits and rest == [7] * 7 + [9] * fits, (delay, event, hex(s), rest)
+        assert first == 0x8007 and bool(s & OVF) != fits and rest == [7] * 15 + [9] * fits, (delay, event, hex(s), rest)
         await b.write(STATUS, [0], 0)
     assert seen == {"push", "both", "pop"}, seen
 
@@ -648,15 +648,15 @@ async def quiet_until_reset(dut):
 
 @cocotb.test(timeout_time=4, timeout_unit="ms")
 async def full_transmit_queue(dut):
-    """The queue holds four words. A fifth is refused, and the host can see that."""
+    """The queue holds 16 words. One more is refused, and the host can see that."""
     b = await bench(dut); await b.load("uart")
     ref = Uart(0, 40); b.devices.append(ref)
-    await b.write(TX, [1, 2, 3, 4], 0)
+    sent = list(range(1, 17)); await b.write(TX, sent, 0)
     assert not (await b.read(STATUS, 1, 0))[0] & OVF
-    await b.write(TX, [5], 0)
+    await b.write(TX, [99], 0)
     assert (await b.read(STATUS, 1, 0))[0] & OVF
-    await b.write(STATUS, [0], 0); await b.run(0, A, [0], (20, 20, 0)); await b.clocks(2500)
-    assert ref.rx == [1, 2, 3, 4], ref.rx
+    await b.write(STATUS, [0], 0); await b.run(0, A, [0], (20, 20, 0)); await b.clocks(9000)
+    assert ref.rx == sent, ref.rx
     await b.clean(0)
 
 
@@ -1229,3 +1229,254 @@ async def a_dead_controller_blocks_the_bus(dut):
     acks = [await controller_dies(b, d, False, rnd, I2C_WRITE) for d in (1690, 3310, 4930)]
     dut._log.info(f"next message lost: {sum(not ok for _, ok in ends)} of {len(ends)} reads, {sum(not ok for _, ok in acks)} of 3 acknowledges")
     assert sum(not ok for _, ok in ends) >= 6 and not any(ok for _, ok in acks)
+
+
+# ---- self-clocked frames ------------------------------------------------------------------------------------
+
+FIRST = 0x200                                                    # in the receive queue: a frame starts with this byte
+
+
+async def drain(b, t, out):
+    out += [w & 0x3FF for w in await b.read(RX, 6, t) if w >> 15]
+
+
+def frames(words):
+    out = []
+    for w in words:
+        if w & FIRST: out.append([])
+        out[-1].append(w & 255)
+    return out
+
+
+def heard(words): return [f[:1] if f[0] == 0xD2 else f for f in frames(words)]   # without the note after an ACK
+
+
+async def usb_agree(dut, bit, sizes, seed):
+    """A sends random packets; a model at the far end, B and a monitor must all see exactly those."""
+    b = await bench(dut); await b.load("usb_line"); rnd = random.Random(seed); dut.pull_down.value = 2
+    far = UsbWire(0, 1, bit); b.devices.append(far)
+    for t, role in ((0, A), (1, B), (2, MONITOR)): await b.run(t, role, [0, 1], (1, bit, 1))
+    sent, got = [], {1: [], 2: []}
+    for n in sizes:
+        body = [rnd.choice((0, 255, 0x7E, rnd.randrange(256))) for _ in range(n)]
+        p = [rnd.choice((0xC3, 0x4B, 0xD2, 0x69))] + body; sent.append(p)
+        words = message(p)
+        await b.write(TX, words, 0)
+        while (await b.read(STATUS, 1, 0))[0] >> 12: await drain(b, 1, got[1]); await drain(b, 2, got[2])
+        for _ in range(3): await drain(b, 1, got[1]); await drain(b, 2, got[2])
+        await b.clocks(20 * bit)
+    assert far.errors == [] and far.packets == sent, f"{far.errors} {far.packets} {sent}"
+    assert frames(got[1]) == sent and frames(got[2]) == sent, (sent, got)
+    for t in range(3): await b.clean(t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_line_low_speed(dut): await usb_agree(dut, 40, (0, 2, 5, 10, 3), 1)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_line_full_speed(dut): await usb_agree(dut, 5, (0, 2, 3, 0, 3, 2), 2)
+
+
+async def usb_listen(dut, bit, true_bit, skew, seed):
+    """Packets from a far end that is off speed, with its two lines switching apart."""
+    b = await bench(dut); await b.load("usb_line"); rnd = random.Random(seed); dut.pull_down.value = 2
+    far = UsbWire(0, 1, true_bit, skew); b.devices.append(far)
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0, 1], (1, bit, 1))
+    await b.clocks(100)
+    sent, got = [], {1: [], 2: []}
+    for i in range(24):
+        sent.append([0xC3] + [rnd.choice((0, 255, 0x7E, 0xFC, rnd.randrange(256))) for _ in range(rnd.randrange(8))])
+        far.send(sent[-1]); await b.clocks(110 * bit)
+        for t in (1, 2):
+            for _ in range(2): await drain(b, t, got[t])
+    assert far.packets == sent and frames(got[1]) == sent and frames(got[2]) == sent, (sent, got)
+    for t in (1, 2): await b.clean(t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_listen_low_speed(dut):
+    await usb_listen(dut, 40, 40 * 1.015, 6, 3)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_listen_full_speed(dut):
+    for i, off in enumerate((0.9975, 1.0025)): await usb_listen(dut, 5, 5 * off, 0, 4 + i)
+
+
+async def hdlc(dut, bit, off, seed):
+    """A node outside, off speed, and A in turn. B and a monitor hear both."""
+    b = await bench(dut); await b.load("hdlc"); rnd = random.Random(seed)
+    make = lambda n: [rnd.choice((255, 0x7E, 0x1F, rnd.randrange(256))) for _ in range(n)]
+    sent = [make(n) for n in (1, 6, 3)]
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0], (1, bit, 1))
+    node = HdlcNode(0, bit * off, sent, b.n + 700); b.devices.append(node)
+    got = {1: [], 2: []}
+    while b.n < node.start + len(node.wave) * bit * off:
+        for t in got: await drain(b, t, got[t])
+    for t in got: await drain(b, t, got[t]); await drain(b, t, got[t])
+    want = [f + crc_lsb(f, 0x8408) for f in sent]
+    assert frames(got[1]) == want and frames(got[2]) == want, (want, got)
+    ear = HdlcNode(0, bit, listen=True); b.devices[:] = [ear]; got = {1: [], 2: []}; sent = [make(n) for n in (2, 7)]
+    await b.run(0, A, [0], (1, bit, 1))
+    for f in sent:
+        w = message(f + crc_lsb(f, 0x8408))
+        await b.write(TX, w, 0)
+        while (await b.read(STATUS, 1, 0))[0] >> 12:
+            for t in got: await drain(b, t, got[t])
+        await b.clocks(60 * bit)
+        for t in got: await drain(b, t, got[t]); await drain(b, t, got[t])
+    want = [f + crc_lsb(f, 0x8408) for f in sent]
+    assert ear.decode() == sent, (sent, ear.decode())
+    assert frames(got[1]) == want and frames(got[2]) == want, (want, got)
+    for t in range(3): await b.clean(t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_slow(dut): await hdlc(dut, 100, 1.02, 6)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_fast(dut): await hdlc(dut, 24, 0.98, 7)
+
+
+# ---- USB: tokens, data and handshakes -----------------------------------------------------------------------
+
+DATA0, DATA1, ACK, NAK, SETUP, IN, OUT = 0xC3, 0x4B, 0xD2, 0x5A, 0x2D, 0x69, 0xE1
+
+
+def usb_data(pid, body): return [pid, *body, *crc_lsb(body, 0xA001)]
+
+
+def usb_key(addr, ep=0):
+    t = usb_token(IN, addr, ep); return t[1] | t[2] << 8
+
+
+async def usb_enumerate(dut, bit):
+    """An outside host resets Duet, reads its descriptor, gives it an address and reads again."""
+    b = await bench(dut); await b.load("usb"); dut.pull_down.value = 2
+    host = UsbWire(0, 1, bit); b.devices.append(host)
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0, 1], (16 * bit, bit, 1), k=usb_key(0))
+    desc = UsbDevice.DESCRIPTOR; seen = {1: [], 2: []}; mcu = {"addr": 0}; quick = []
+
+    async def device():                                           # the microcontroller behind the chip
+        done, answers, fresh = 0, [], None
+        while True:
+            await drain(b, 1, seen[1]); await drain(b, 2, seen[2])
+            for p in frames(seen[1])[done:]:
+                if p[-1] not in (ACK, SETUP): continue                          # not (yet) accepted
+                done = len(frames(seen[1]))
+                if p[-1] == SETUP and p[0] == DATA0 and len(p) == 12:
+                    s = p[1:9]
+                    if s[1] == 6: d = desc[: s[6]]; answers = [d[i:i + 8] for i in range(0, len(d), 8)]
+                    else: answers, fresh = [[]], s[2]
+                    pid = DATA1; await b.write(TX, message(usb_data(pid, answers.pop(0))), 1)
+                elif p == [ACK]:
+                    if answers: pid ^= DATA0 ^ DATA1; await b.write(TX, message(usb_data(pid, answers.pop(0))), 1)
+                    elif fresh is not None: await b.write(CFG, [usb_key(fresh)], 1, K); mcu["addr"], fresh = fresh, None
+
+    async def reply():
+        end, n = host.ends[-1], len(host.packets)
+        while len(host.packets) == n:
+            await b.clocks(2)
+            if b.n > end + 18 * bit and not host.active and len(host.packets) == n: return None
+        quick.append((host.starts[-1] - end) / bit); return host.packets[-1]
+
+    async def put(*packets):
+        for p in packets:
+            n = len(host.packets); host.send(p)
+            while len(host.packets) == n: await b.clocks(2)
+            if p is not packets[-1]: await b.clocks(3 * bit)
+
+    async def transfer(addr, setup, n):
+        await put(usb_token(SETUP, addr, 0), usb_data(DATA0, setup)); assert await reply() == [ACK]
+        got, pid = [], DATA1
+        while True:
+            for _ in range(60):
+                await b.clocks(100 + 4 * bit); await put(usb_token(IN, addr, 0)); r = await reply()
+                if r != [NAK]: break
+            assert r[0] == pid and r[-2:] == crc_lsb(r[1:-2], 0xA001), r
+            await b.clocks(3 * bit); await put([ACK]); got += r[1:-2]; pid ^= DATA0 ^ DATA1
+            if len(r) < 11 or len(got) >= n: return got
+
+    task = cocotb.start_soon(device())
+    await b.clocks(100); held = b.n
+    dut.pull_down.value = 2; b.devices.append(Low(0, 1, held + 40 * bit)); await b.clocks(45 * bit)
+    assert await transfer(0, [0x80, 6, 0, 1, 0, 0, 8, 0], 8) == desc[:8]
+    assert await transfer(0, [0, 5, 23, 0, 0, 0, 0, 0], 0) == []
+    while mcu["addr"] != 23: await b.clocks(100)
+    await b.clocks(600)
+    await put(usb_token(IN, 0, 0)); assert await reply() is None                 # not its address any more
+    bad = usb_token(IN, 23, 0); bad[2] ^= 0x80
+    await put(bad); assert await reply() is None                                 # a token with a bad CRC5
+    s = usb_data(DATA0, [0x80, 6, 0, 1, 0, 0, 18, 0]); s[3] ^= 1
+    await put(usb_token(SETUP, 23, 0), s); assert await reply() is None          # data with a bad CRC16
+    await b.clocks(5000)                                         # the microcontroller has to read that too
+    assert await transfer(23, [0x80, 6, 0, 1, 0, 0, 18, 0], 18) == desc
+    await b.clocks(3000); task.cancel()
+    dut._log.info(f"answers after {min(quick):.2f} to {max(quick):.2f} bits")
+    assert 2 <= min(quick) + 1 / bit and max(quick) <= 7.5        # the model sees its own edges a clock late
+    assert host.errors in ([], ["sync"]), host.errors
+    return b, host, seen
+
+
+class Low:
+    """Pulls lines low until a given clock: a USB reset."""
+    def __init__(self, a, b, until): self.pins, self.until = (a, b), until
+
+    def step(self, n, pads, drive):
+        if n < self.until: drive(self.pins[0], 0); drive(self.pins[1], 0)
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def usb_device_low_speed(dut):
+    b, host, seen = await usb_enumerate(dut, 40)
+    for _ in range(4): await drain(b, 2, seen[2])
+    assert heard(seen[2]) == host.packets                      # the monitor got every packet of both sides
+    await b.clean(1); await b.clean(2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_device_full_speed(dut):
+    b, host, seen = await usb_enumerate(dut, 5)
+
+
+async def usb_host(dut, bit, naks):
+    """Duet is the host of an outside device, and a monitor listens."""
+    b = await bench(dut); await b.load("usb"); dut.pull_down.value = 2
+    dev = UsbDevice(0, 1, bit, naks); b.devices.append(dev); got = {0: [], 2: []}
+    for t, role in ((0, A), (2, MONITOR)): await b.run(t, role, [0, 1], (18 * bit, bit, 1))
+
+    async def go(*packets):
+        have = len(frames(got[0]))
+        words = [message(p) for p in packets]
+        for w in words[:-1]: w[-1] |= 0x200                      # the next message is to follow at once
+        for w in words: await b.write(TX, w, 0)
+        for _ in range(4 if bit == 5 else 7): await b.clocks(20 * bit); await drain(b, 0, got[0]); await drain(b, 2, got[2])
+        return heard(got[0])[have:]
+
+    async def transfer(addr, setup, n):
+        assert await go(usb_token(SETUP, addr, 0), usb_data(DATA0, setup)) == [[ACK]]
+        out, pid, nak = [], DATA1, 0
+        while True:
+            r = await go(usb_token(IN, addr, 0))
+            if r == [[NAK]]: nak += 1; continue
+            assert len(r) == 1 and r[0][0] == pid, r
+            out += r[0][1:-2]; pid ^= DATA0 ^ DATA1
+            if len(r[0]) < 11 or len(out) >= n: return out, nak
+    d = UsbDevice.DESCRIPTOR
+    assert await transfer(0, [0x80, 6, 0, 1, 0, 0, 8, 0], 8) == (d[:8], naks)
+    assert await transfer(0, [0, 5, 9, 0, 0, 0, 0, 0], 0) == ([], naks)
+    assert await go(usb_token(IN, 0, 0)) == []                   # nobody is at address 0 now: a timeout
+    assert await transfer(9, [0x80, 6, 0, 1, 0, 0, 18, 0], 18) == (d, 3 * naks)
+    assert dev.errors == [] and dev.acked == 5 and dev.addr == 9
+    assert heard(got[2]) == dev.packets
+    await b.clean(0); await b.clean(2)
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def usb_host_low_speed(dut): await usb_host(dut, 40, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_host_full_speed(dut): await usb_host(dut, 5, 1)

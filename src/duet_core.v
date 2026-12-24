@@ -22,7 +22,7 @@ module duet_core (
     input  wire [2:0]  f_ca,
     input  wire [15:0] f_wd, f_memq,
     output wire [`DUET_F_THREAD-1:0] f_th0,
-    output wire [128:0] f_fifo0,
+    output wire [355:0] f_fifo0,
     output wire [67:0] f_shared,        // clocks, slot counter, inputs as the threads see them
     output wire [17:0] f_exec0,         // what thread 0 executes this cycle
     output wire [11:0] f_fetch,         // {en, write, address}
@@ -113,11 +113,11 @@ module duet_core (
   wire [15:0] oe_f, val_f; wire [63:0] maps; wire [3:0] attn;
   genvar i;
   generate for (i = 0; i < 4; i = i + 1) begin : th
-    wire txf_full, txv, txpop, rxfull, rxpush, rxv; wire [9:0] txq; wire [8:0] rxd, rxq;
-    wire [2:0] txn; wire [3:0] rxn; wire [7:0] fl;
+    wire txf_full, txv, txpop, rxfull, rxpush, rxv; wire [9:0] txq; wire [9:0] rxd, rxq;
+    wire [4:0] txn, rxn; wire txw; wire [7:0] fl;
     wire sel = (tid == i);
 `ifdef FORMAL
-    wire [`DUET_F_THREAD-1:0] fst; wire [46:0] ftx; wire [81:0] frx;
+    wire [`DUET_F_THREAD-1:0] fst; wire [177:0] ftx, frx;
 `endif
     duet_thread u (
 `ifdef FORMAL
@@ -129,24 +129,23 @@ module duet_core (
         .alu_y(y), .alu_f(alu_f),
         .cfg_we(cfg_we && sel), .cfg_addr(cfg_addr), .cfg_wd(wd), .cfg_rd(cfg_rds[i*16 +: 16]),
         .clr_flags(clr_we && sel), .tx_lost(tx_we && sel && txf_full && !txpop),
-        .tx_valid(txv), .tx_data(txq), .tx_pop(txpop),
+        .tx_valid(txv), .tx_data(txq), .tx_pop(txpop), .tx_whole(txw),
         .rx_full(rxfull && !(rx_pop && sel)), .rx_push(rxpush), .rx_data(rxd),
         .drv_oe(oe_f[i*4 +: 4]), .drv_val(val_f[i*4 +: 4]), .map(maps[i*16 +: 16]), .flags(fl));
-    duet_fifo #(.W(10)) txf (
+    duet_fifo #(.W(10), .AW(4)) txf (
 `ifdef FORMAL
         .f_state(ftx),
 `endif
         .clk(clk), .rst_n(rst_n), .push(tx_we && sel), .d(wd[9:0]),
-        .pop(txpop), .q(txq), .valid(txv), .full(txf_full), .level(txn));
-    // a monitor hears both parties, so the receive side is deeper
-    duet_fifo #(.W(9), .AW(3)) rxf (
+        .pop(txpop), .q(txq), .valid(txv), .full(txf_full), .level(txn), .whole(txw));
+    duet_fifo #(.W(10), .AW(4)) rxf (
 `ifdef FORMAL
         .f_state(frx),
 `endif
         .clk(clk), .rst_n(rst_n), .push(rxpush), .d(rxd),
-        .pop(rx_pop && sel), .q(rxq), .valid(rxv), .full(rxfull), .level(rxn));
-    assign rx_rds[i*16 +: 16] = {rxv, 6'd0, rxv ? rxq : 9'd0};
-    assign st_rds[i*16 +: 16] = {1'b0, txn, rxn, fl};
+        .pop(rx_pop && sel), .q(rxq), .valid(rxv), .full(rxfull), .level(rxn), .whole());
+    assign rx_rds[i*16 +: 16] = {rxv, 5'd0, rxv ? rxq : 10'd0};
+    assign st_rds[i*16 +: 16] = {txn[4] ? 4'd15 : txn[3:0], rxn[4] ? 4'd15 : rxn[3:0], fl};   // 16 reads as 15
     assign attn[i] = rxv || fl[5];
   end endgenerate
 `ifdef FORMAL
@@ -175,16 +174,19 @@ module duet_core (
   wire _unused = &{lo[15:11], hi[15:8], 1'b0};
 endmodule
 
-// Small FIFO, 2**AW entries.
-module duet_fifo #(parameter W = 8, parameter AW = 2) (
+// Small FIFO, 2**AW entries. `whole`: it is full, or some entry ends a message (bit 8) that no other is
+// chained to (bit 9).
+module duet_fifo #(parameter W = 10, parameter AW = 4) (
     input  wire clk, input wire rst_n,
     input  wire push, input wire [W-1:0] d,
     input  wire pop, output wire [W-1:0] q, output wire valid, output wire full,
 `ifdef FORMAL
-    output wire [(W<<AW)+3*AW:0] f_state,
+    output wire [(W<<AW)+4*AW+1:0] f_state,
 `endif
-    output reg  [AW:0] level
+    output reg  [AW:0] level, output wire whole
 );
+  reg [AW:0] ends;
+  assign whole = level[AW] || ends != 0;
   reg [W-1:0] m [0:(1<<AW)-1];
   reg [AW-1:0] wp, rp;
 `ifdef FORMAL
@@ -194,7 +196,7 @@ module duet_fifo #(parameter W = 8, parameter AW = 2) (
     wire [AW-1:0] pos = e[AW-1:0] - rp;
     assign f_state[e*W +: W] = ({1'b0, pos} < level) ? m[e] : {W{1'b0}};
   end endgenerate
-  assign f_state[(W<<AW)+3*AW : (W<<AW)] = {wp, rp, level};
+  assign f_state[(W<<AW)+4*AW+1 : (W<<AW)] = {wp, rp, level, ends};
 `endif
   assign valid = level != 0;
   assign full  = level[AW];
@@ -202,11 +204,12 @@ module duet_fifo #(parameter W = 8, parameter AW = 2) (
   wire do_pop = pop && valid, do_push = push && (!full || do_pop);
   always @(posedge clk) if (do_push) m[wp] <= d;
   always @(posedge clk)
-    if (!rst_n) begin wp <= 0; rp <= 0; level <= 0; end
+    if (!rst_n) begin wp <= 0; rp <= 0; level <= 0; ends <= 0; end
     else begin
       if (do_push) wp <= wp + 1'b1;
       if (do_pop)  rp <= rp + 1'b1;
       level <= level + {{AW{1'b0}}, do_push} - {{AW{1'b0}}, do_pop};
+      ends  <= ends + {{AW{1'b0}}, do_push && d[8] && !d[9]} - {{AW{1'b0}}, do_pop && q[8] && !q[9]};
     end
 endmodule
 

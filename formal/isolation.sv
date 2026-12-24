@@ -16,7 +16,7 @@ module isolation (
     input wire [15:0] bidir, aux
 );
   wire [`DUET_F_THREAD-1:0] th [0:1];
-  wire [128:0] ff [0:1]; wire [67:0] sh [0:1]; wire [17:0] ex [0:1]; wire [11:0] fe [0:1];
+  wire [355:0] ff [0:1]; wire [67:0] sh [0:1]; wire [17:0] ex [0:1]; wire [11:0] fe [0:1];
   wire [7:0] po [0:1]; wire [7:0] oe [0:1];
   genvar g;
   generate for (g = 0; g < 2; g = g + 1) begin : c
@@ -53,10 +53,11 @@ module isolation (
     drives:  assert (th[0][7:0] == th[1][7:0]);
     state:   assert (th[0] == th[1]);
     queues:  assert (ff[0] == ff[1]);
-    // queue pointers agree with the fill level (ff = {tx: wp rp level entries, rx: the same})
-    txq:     assert (ff[0][128:127] == ff[0][126:125] + ff[0][123:122] && ff[0][124:122] <= 3'd4);
-    rxq:     assert (ff[0][81:79] == ff[0][78:76] + ff[0][74:72] && ff[0][75:72] <= 4'd8);
-    burst:   assert (!th[0][49] || th[0][85]);           // bst implies busy; lockstep.sv relies on it
+    // queue pointers agree with the fill level (ff = {tx: wp rp level ends entries, rx: the same})
+    txq:     assert (ff[0][355:352] == ff[0][351:348] + ff[0][346:343] && ff[0][347:343] <= 5'd16);
+    rxq:     assert (ff[0][177:174] == ff[0][173:170] + ff[0][168:165] && ff[0][169:165] <= 5'd16);
+    burst:   assert (!th[0][49] || th[0][143]);          // bst implies busy; lockstep.sv relies on it
+    frame:   assert (!th[0][107] || (th[0][143] && !th[0][49]));   // and so does cst, without bst
     clocks:  assert (sh[0][67:34] == sh[1][67:34]);
     decode:  assert (ex[0][17:16] == ex[1][17:16] && sh[0][0] == sh[1][0]);
     if (ex[0][17]) words: assert (ex[0][15:0] == ex[1][15:0]);

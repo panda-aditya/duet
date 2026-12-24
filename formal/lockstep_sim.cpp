@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
   Vlockstep *d = new Vlockstep;
   uint64_t runs = 0, in_time = 0, bad = 0, illegal = 0;
   auto tick = [&] { d->clk = 0; d->eval(); d->clk = 1; d->eval(); };
-  int variants = STEP == 3 ? 8 * 3 * (7 - HALF) : STEP == 2 ? 2 * 2 * 7 : 3 * 7;
+  int variants = STEP == 4 ? 2 * 4 * 3 : STEP == 3 ? 8 * 3 * (7 - HALF) : STEP == 2 ? 2 * 2 * 7 : 3 * 7;
   for (int t = 0; t <= 52; t++) for (int at = 0; at < 512; at++) {
     if ((at & 7) && (at >> 3 & 7) && at >> 6) continue;                    // the first one starts at 0
     if ((t * 512 + at) % of != share) continue;
@@ -39,6 +39,10 @@ int main(int argc, char **argv) {
         a1 = who << 10 | ln << 8 | ln2 << 6 | v << 5 | v2 << 4;
         a2 = who << 10 | (end ? ln2 : ln) << 8 | off << 6 | (end ? v2 : v) << 5 | (rnd() & 1) << 4;
         idle(who, ln, !v); idle(who, ln2, !v2);
+      } else if (STEP == 4) {
+        who = var & 1; int d3 = rnd() & 1; dv[1 + d3] = 4 + var / 8;
+        a1 = who << 10 | ln << 8 | 1 << 7 | d3 << 6 | 1 << 5 | (var >> 1 & 1) << 4 | (var >> 2 & 1 ? 1 << 3 : 1 << 2);
+        idle(who, ln, 1); idle(who, ln ^ 1, 1);
       } else {
         who = var >> 2 & 1; v = var >> 1 & 1; c = 1 + var / 8 % 3; pick(HALF + var / 24);
         a1 = (var & 1) << 11 | who << 10 | ln << 8 | off << 6 | v << 5 | ((ln + 1 + rnd() % 3) & 3) << 3
@@ -48,7 +52,7 @@ int main(int argc, char **argv) {
       d->arg1 = a1; d->arg2 = a2; d->i_d1 = dv[0]; d->i_d2 = dv[1]; d->i_d3 = dv[2]; d->i_t = t; d->at1 = at;
       d->gap = rnd() & 511; d->i_sa = rnd(); d->i_sb = rnd(); d->i_c = c; d->i_f = rnd() & 1; d->i_pin = pin;
       d->i_od = rnd() & 0xFFF; d->i_end = ends; d->ext = 15;
-      d->i_o = uint64_t(rnd()) << 16 ^ rnd(); d->i_x = rnd() & 7; d->i_lst = rnd() & 7;
+      d->i_o = uint64_t(rnd()) << 16 ^ rnd() ^ (rnd() & 1 ? 0xFFFFFFFFull >> (rnd() & 15) : 0); d->i_x = rnd() & 7; d->i_lst = rnd() & 7;
       d->restart = 1; tick(); d->restart = 0;
       bool world = STEP == 1 && (OP == 4 || OP == 5) && off;
       bool legal = true;

@@ -26,9 +26,9 @@ rises again.
 |---|---|
 | 0 | program memory. Needs at least one stopped thread; never disturbs running ones |
 | 1 | thread registers: 0 control `{od[3:0], 0, role[1:0], run}`, 1 pc, 2 line map (4 bits per logical line), 3-5 d1-d3, 6 k, 7 y (write) or T (read) |
-| 2 | transmit queue (write): `{restart, last, byte}`. Four words; writing to a full queue loses the word and sets overflow, unless the thread takes one on that very clock |
-| 3 | receive queue (read): `{valid, 6'b0, stream, byte}` |
-| 4 | status (write clears faults): `{0, tx level[2:0], rx level[3:0], overflow, late, fault, muted, ended, F, busy, run}` |
+| 2 | transmit queue (write): `{restart, last, byte}`. 16 words; writing to a full queue loses the word and sets overflow, unless the thread takes one on that very clock |
+| 3 | receive queue (read): `{valid, 5'b0, first byte of a frame, stream, byte}`, 16 words |
+| 4 | status (write clears faults): `{tx level[3:0], rx level[3:0] (15 can also mean 16), overflow, late, fault, muted, ended, F, busy, run}` |
 
 ## How to test
 
