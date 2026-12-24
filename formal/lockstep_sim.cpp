@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
       d->arg1 = a1; d->arg2 = a2; d->i_d1 = dv[0]; d->i_d2 = dv[1]; d->i_d3 = dv[2]; d->i_t = t; d->at1 = at;
       d->gap = rnd() & 511; d->i_sa = rnd(); d->i_sb = rnd(); d->i_c = c; d->i_f = rnd() & 1; d->i_pin = pin;
       d->i_od = rnd() & 0xFFF; d->i_end = ends; d->ext = 15;
+      d->i_o = uint64_t(rnd()) << 16 ^ rnd(); d->i_x = rnd() & 7; d->i_lst = rnd() & 7;
       d->restart = 1; tick(); d->restart = 0;
       bool world = STEP == 1 && (OP == 4 || OP == 5) && off;
       bool legal = true;

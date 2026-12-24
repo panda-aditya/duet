@@ -3,8 +3,8 @@
 The competition allows AI tools and asks entrants to describe their use.
 
 - 24 Dec 2026: Claude surveyed the rules and public entries, proposed the choreography idea, and wrote
-  the first RTL, assembler, firmware, tests and docs in one session. Aditya chose the competition;
-  he had not yet reviewed the design when this was written.
+  the first RTL, assembler, firmware, tests and docs in one session. Aditya chose the competition
+  and had not yet reviewed the design when this was written.
 - 24 Dec 2026, later: working alone for some hours with Aditya's go-ahead, Claude added the burst unit, the `LATE` fixes,
   the proofs and planted bugs in formal/, the assembler's checks, the programs and reference devices for CAN, 1-Wire,
   PS/2, JTAG, SWD and odd-length words, and the layout settings with the IR-drop step. The idea behind that step came from
@@ -13,3 +13,5 @@ The competition allows AI tools and asks entrants to describe their use.
 - 24 Dec 2026, audit: at Aditya's request a second model, GPT-6.3 Astra, reviewed the whole repository read-only and
   reported 31 findings. Claude checked each against the code, fixed the ones listed in HANDOFF.md and wrote a test for
   most of them. The tests for hardware bugs were also run on the old hardware to see them fail.
+- 24 Dec 2026, second audit: the same model checked the fixes and reported 24 further points, most of them corner cases, four of them
+  about what the proofs claimed, and 7 slips in the docs. Claude worked through them in the same way. HANDOFF.md lists what was left.

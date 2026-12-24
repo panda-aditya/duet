@@ -12,7 +12,7 @@ one() {
   for k in $(seq 0 $((J - 1))); do "$OUT/$name/sim" $((reps * R)) 1 $k $J > "$OUT/$name.$k" & done; wait
   cat "$OUT/$name".[0-9]* | grep BAD | head -3
   cat "$OUT/$name".[0-9]* | awk -v n="$name" -v j="$J" '/^runs/ {r+=$2; i+=$4; b+=$6; k++}
-    END {printf "%-6s %s: %d runs, %d of them without LATE, %d wrong\n", n, (k == j && !b && i) ? "ok" : "FAILED", r, i, b}'
+    END {printf "%-6s %s: %d runs, %d of them without LATE, %d wrong\n", n, k != j ? "INCOMPLETE" : b ? "WRONG" : i ? "ok" : "NEVER IN TIME", r, i, b}'
 }
 rc=0
 while read -r line; do case " ${ONLY:-edge set put get chk offer burst} " in *" ${line%% *} "*)

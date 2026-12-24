@@ -1018,6 +1018,14 @@ async def swd_target(dut):
         got = (await b.talk({0: [1, *swd_data(v)]}, {0: 1}))[0]; assert got == [(0, swd_request(0, 1))], (ones, zeros, got)
         while not dev.done: await b.clocks(200)
         assert dev.got == [(1, v, True)], (ones, zeros, dev.got)
+    # the fastest clock that fw/swd.duet promises, at every phase to the thread's slot
+    for phase in range(4):
+        dev = SwdHost(0, 1, 60, [(swd_request(0, 1), None), (swd_request(2, 0), 0x12345678)], b.n + 500 + phase)
+        b.devices[:] = [dev]; got = (await b.talk({0: [1, *swd_data(v), 1]}, {0: 7}))[0]
+        while not dev.done: await b.clocks(200)
+        assert got[2:] == [(0, x) for x in (0x78, 0x56, 0x34, 0x12, par)], (phase, got)
+        assert dev.got == [(1, v, True), (1, None, None)], (phase, dev.got)
+        await b.clean(0)
     dev = SwdHost(0, 1, 100, [(swd_request(0, 1) ^ 0x20, None)], b.n + 500); b.devices[:] = [dev]
     while not dev.done: await b.clocks(200)
     assert dev.got == [(7, None, None)] and (await b.read(RX, 1, 0))[0] >> 15 == 0, dev.got

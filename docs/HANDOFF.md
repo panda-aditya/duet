@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=46 PASS=46; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=53 PASS=53; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -41,9 +41,9 @@ That was a keyword search of five repos, not of the whole field. Search again be
 | SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
 | CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
 | **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
-| **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F, or one is `LATE`; and pin, time and sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
-| The same for all of those and for offers and bursts of 1-3 bits, by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
-| The checks notice bugs: 16 of 16 planted ones give a counterexample | `formal/mutants.sh` |
+| **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F. Exactly the parties that come too late are `LATE`, every party drives what it should on every clock, and T, F and the sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
+| The same for all of those, and for offers and bursts of 1-3 bits (for a burst's data only that the parties agree), by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
+| The checks notice bugs: 23 of 23 planted ones give a counterexample | `formal/mutants.sh` |
 | The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
 
 CI runs the tests on every push. `gh workflow run formal` runs the proofs, about half an hour.
@@ -68,8 +68,16 @@ CI runs the tests on every push. `gh workflow run formal` runs the proofs, about
   and parties that quit could drive pins; offsets on a T far ahead or far behind fired at the wrong time without `LATE`;
   LSB-first streams returned the wrong byte; a full transmit queue lost words silently; reset release was not synchronised;
   a long pause could stall a stream; a status clear could swallow a new error. Tests in the section "corners of the
-  hardware" in test/test.py cover all but the last and the reset. Fixed in the assembler: four ways for
+  hardware" in test/test.py cover all but the last. Fixed in the assembler: four ways for
   parties to part unnoticed. Fixed in the programs: everything but the points marked (audit) below.
+- **Second audit, same day**, of those fixes: 24 more points, and 7 slips in the docs. In hardware: T that had been dragged along could still be
+  read or timed from without `LATE`; a word that arrived just as the host took one from a full queue was lost; reset needed
+  a clock to take the design off the pins. In the proofs: a drive at the wrong moment, or a needless `LATE`, went unnoticed.
+  In the programs: CAN could start early, or inside another node's frame; the SWD target was only good for 350 kHz.
+  All fixed but the rest of limits 3 and 4. `spi_fast_short_deselect` passes on the old hardware as well: nothing shows the
+  bug it was written for, a burst whose end was missed while it handed over a byte.
+- **Wire capacitance.** The technology LEF gives half of what extraction finds, so the first netlist that routed was
+  far too weak (13 ns short in the slow corner). src/config.json now sets the measured value.
 
 ## Known limits
 
@@ -80,10 +88,11 @@ CI runs the tests on every push. `gh workflow run formal` runs the proofs, about
 3. A burst reached after its clock's second edge goes wrong without `LATE`. Programs must leave time (docs/isa.md).
 4. CAN: no 29-bit identifiers, no error frames, and it only synchronises at the start of a frame, so nodes must agree
    within about 0.1%. At 250 kbit/s it samples mid-bit. A sender never acknowledges the frame it lost to: a complete
-   node is an A and a B thread on the same pins. (audit)
+   node is an A and a B thread on the same pins, and as that B acknowledges its own A too, such a node can't tell whether
+   anyone else is there. (audit)
 5. JTAG, device side: plays back the bits it is given on every clock. It has no TAP state machine, so it drives TDO outside
    the shift states too, and must be the only device on the line. (audit) Whole bytes only.
-6. PS/2: keyboard to host only. SWD: no multi-drop; the JTAG-to-SWD sequence has to be sent with jtag.duet.
+6. PS/2: keyboard to host only. SWD: at most 500 kHz with an outside debugger, no multi-drop; the JTAG-to-SWD sequence has to be sent with jtag.duet.
 7. Threads that talk to each other over a pin need the signal to go out and back in within one clock. See "Clock" in
    docs/info.md. (audit)
 8. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
