@@ -738,7 +738,7 @@ class UsbWire:
                 ones = 0; continue
             out.append(b); ones = ones + 1 if b else 0
         out = out[1:]
-        if len(out) % 8 == 1 and len(out) > 8: out.pop()         # 7.1.9.1: hubs may stretch the last bit
+        if len(out) % 8 == 1 and len(out) > 8 and out[-1]: out.pop()         # 7.1.9.1: hubs may stretch the last bit
         if len(out) % 8: self.errors.append(f"{len(out)} bits"); return
         self.packets.append([sum(b << i for i, b in enumerate(out[j:j + 8])) for j in range(0, len(out), 8)])
 

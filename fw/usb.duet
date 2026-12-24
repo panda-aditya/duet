@@ -5,7 +5,7 @@
 ; K = the token's last two bytes for B's address and endpoint: 7 bits, 4 bits, CRC5. The host sets it, also while B runs.
 ; d1 = how long to wait for an answer (16 bits), d2 = one bit: 5 clocks at full speed, 40 at low speed.
 ; B hears of data packets for it, and after each one that it accepted, of the token: 0x2d is SETUP, 0xe1 OUT.
-; A bus reset sets FAULT: then stop the thread, which empties its queue, set K for address 0 and start it again.
+; A bus reset sets FAULT, whatever was going on: then stop the thread, which empties its queue, set K for address 0 and start it again.
 ; An answer counts once A's ACK is there. If none comes, put the same packet in the queue again.
 ; A data packet that finds no room in the receive queue is not acknowledged. One of 8 bytes needs 12 words.
 ; Line dp idles high: D+ at full speed, D- at low speed.
@@ -16,7 +16,9 @@
 
         ldi     y 0x01
         ldih    y 0xa0          ; the polynomial of CRC16, bits reversed
-again:  ldi     c 0x69          ; the PID of an IN token
+        jmp     go
+again:  b1      reset           ; it may have come instead of data or an answer
+go:     ldi     c 0x69          ; the PID of an IN token
         ldih    o 0xd2          ; the PID of an ACK
 next:   clr
         frame.A dp +d2 nrzi pair msg quiet

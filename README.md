@@ -38,7 +38,7 @@ controller that left the bus stuck, and a listening thread sends exactly the clo
 | [swd](fw/swd.duet) | 132 | a reference debug port and debugger, up to 500 kHz: line reset, WAIT, parity |
 | [ws2812](fw/ws2812.duet) | 34 | a reference LED strip and controllers at both ends of the datasheet's tolerance |
 | [dali](fw/dali.duet) | 49 | a reference node at the real 1200 bit/s, and 10% off speed |
-| [usb](fw/usb.duet) | 36 | a reference host and device at low speed, 1.5 Mbit/s, and full speed, 12 Mbit/s: transactions, NAK, bad packets, lost ACKs, bus resets |
+| [usb](fw/usb.duet) | 38 | a reference host and device at low speed, 1.5 Mbit/s, and full speed, 12 Mbit/s: transactions, NAK, bad packets, lost ACKs, bus resets |
 | [usb_line](fw/usb_line.duet) | 5 | the same packets one by one: a pure analyser |
 | [hdlc](fw/hdlc.duet) | 12 | a reference node: flags, also shared ones, stuffing, NRZI, CRC, aborts |
 | [bits](fw/bits.duet) | 18 | a shift register: words of 1 to 8 bits at 7.5 MHz |
