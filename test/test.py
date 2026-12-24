@@ -309,12 +309,13 @@ async def i2c_target_waits_for_its_host(dut):
 
 @cocotb.test(timeout_time=4, timeout_unit="ms")
 async def i2c_start_within_address(dut):
-    """A controller breaks off after four address bits and starts again."""
+    """A controller breaks off after four address bits, or while another address waits to be acknowledged."""
     b = await bench(dut); await b.load("i2c")
     await b.run(0, B, [0, 1], I2C_D, k=0x50 << 1, od=3)
-    dev = I2cController(0, 1, 38, [(0xA0, [0x77])], b.n + 200, false_start=4); b.devices.append(dev)
-    assert await b.recv(0, 2) == [(0, 0xA0), (0, 0x77)]
-    await b.clocks(400); assert dev.done and dev.acks == [1, 1]
+    for early in (4, 9):
+        dev = I2cController(0, 1, 38, [(0xA0, [0x77])], b.n + 200, false_start=early); b.devices[:] = [dev]
+        assert await b.recv(0, 2) == [(0, 0xA0), (0, 0x77)]
+        await b.clocks(400); assert dev.done and dev.acks == [1, 1]
     await b.clean(0)
 
 
@@ -581,6 +582,71 @@ async def spi_fast_lets_go(dut):
 
 
 @cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_fast_short_deselect(dut):
+    """The select goes away for a few clocks, right after the last bit or a little later. Each time is noticed."""
+    b = await bench(dut); await b.load("spi_fast", MODE="cpha")
+    await b.run(0, B, [4, 5, 6, 7], (5, 16, 0))
+    for wait in range(8):
+        for high in (2, 3, 5):
+            await b.write(TX, [0x81], 0); b.devices.clear(); n0 = b.n
+            dev = SpiController(4, 5, 6, 7, 5, [0x35 + wait], b.n + 100, mode=1, lead=60); b.devices.append(dev)
+            while len(dev.sampled) < 8: await b.clocks(1)
+            b.devices.clear(); d = dut; d.ext_oe.value = 0xB0; d.ext_val.value = 0            # clock and select low
+            await b.clocks(wait + 1); d.ext_val.value = 0x80; await b.clocks(high); d.ext_val.value = 0
+            await b.clocks(8); oe = int(d.uio_oe.value) >> 6 & 1; assert not oe, (wait, high)
+            d.ext_val.value = 0x80; await b.clocks(40)
+            assert await b.recv(0, 1) == [(0, 0x35 + wait)] and pack(dev.sampled) == [0x81], (wait, high)
+            s = (await b.read(STATUS, 1, 0))[0]; assert not s & (FAULT | OVF), (wait, high, hex(s))
+            await b.run(0, B, [4, 5, 6, 7], (5, 16, 0))
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def time_that_moved_is_late(dut):
+    """T follows the clock after 16384 clocks. Reading it then, or a timeout from it, is not what others get."""
+    b = await bench(dut)
+    for body in ("add t k\n get.A d +d1", "mov x t", "cmp x t", "edge.B d 0 to=d1"):
+        await b.asm(f"edge.A ck 1\n pull.A\n {body}\n halt"); fine = "edge" not in body
+        for wait, late in ((9000, 0), (20000, LATE)):
+            await b.run(0, A, [0, 1], (18000, 0, 0), k=10000); await b.clocks(wait); await b.write(TX, [1], 0)
+            await b.clocks(400 if "t k" not in body else 21000); s = (await b.read(STATUS, 1, 0))[0]
+            assert s & LATE == late, (body, wait, hex(s)); await b.write(STATUS, [0], 0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms", skip=GATES)
+async def full_receive_queue_takes_a_swap(dut):
+    """The host takes a word from the full queue on the very clock on which the next one comes."""
+    b = await bench(dut); core, seen = dut.user_project.core, set()
+    await b.asm("ldi c 8\n ldi sa 7\n l: push.A\n djnz l\n edge.A q 0 to=d1\n ldi sa 9\n push.A\n halt")
+    for delay in range(0, 28, 2):                                  # the last word comes before, with and after it
+        dut.ext_val.value, dut.ext_oe.value = 4, 4
+        await b.run(0, B, [0, 1, 2], (4000, 0, 0)); await b.clocks(150); event = None
+
+        async def low():
+            nonlocal event
+            for n in range(16 * 3 * 8 + 80):
+                await FallingEdge(dut.clk)
+                if n == 16 * 3 * 8 - 20 + delay: dut.ext_val.value = 0
+                pop, push = int(core.rx_pop.value), int(core.th[0].u.deliver.value)
+                if pop or push: event = event or ("both" if pop and push else "pop" if pop else "push")
+        task = cocotb.start_soon(low()); first = (await b.read(RX, 1, 0))[0]; await task
+        s = (await b.read(STATUS, 1, 0))[0]; rest = [w & 255 for w in await b.read(RX, 9, 0) if w >> 15]
+        fits = event != "push"; seen.add(event)
+        assert first == 0x8007 and bool(s & OVF) != fits and rest == [7] * 7 + [9] * fits, (delay, event, hex(s), rest)
+        await b.write(STATUS, [0], 0)
+    assert seen == {"push", "both", "pop"}, seen
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def quiet_until_reset(dut):
+    """With reset low from the start, no pin is driven, even before the first clock."""
+    dut.rst_n.value = 0; dut.ena.value = 1; dut.ui_in.value = 2; dut.ext_oe.value = 0; dut.ext_val.value = 0; dut.clk.value = 0
+    await Timer(1, unit="ns")
+    for _ in range(6):
+        assert str(dut.uio_oe.value) == "0" * 8 and str(dut.uo_out.value)[3:6] == "111", (dut.uio_oe.value, dut.uo_out.value)
+        dut.clk.value = 1; await Timer(8, unit="ns"); dut.clk.value = 0; await Timer(8, unit="ns")
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
 async def full_transmit_queue(dut):
     """The queue holds four words. A fifth is refused, and the host can see that."""
     b = await bench(dut); await b.load("uart")
@@ -615,6 +681,14 @@ async def words_of_any_length(dut):
         assert got[0] == [(1, w) for w in [0] + words[:-1]], (n, got[0])
         assert got[2] == [x for w, r in zip(words, [0] + words) for x in ((0, w), (1, r))], (n, got[2])
         await b.clean(0, 2)
+        # and as the shift register, for a controller outside
+        await b.run(1, B, [4, 5, 6, 7], (4, 24, 0), k=n); words = [rnd.randrange(1 << n) for _ in range(3)]
+        for w in words:
+            await b.write(TX, [(~w & (1 << n) - 1) << 8 - n], 1)
+            dev = SpiController(4, 5, 6, 7, 6, [w << 8 - n], b.n + 60, lead=60, cut=2 * n, lag=24); b.devices[:] = [dev]
+            assert await b.recv(1, 1) == [(0, w)], (n, w)
+            assert int("".join(map(str, dev.sampled)), 2) == ~w & (1 << n) - 1, (n, w, dev.sampled); await b.clocks(60)
+        await b.clean(1)
 
 
 CAN_250K, CAN_125K = (16, 120, 120), (16, 360, 120)              # guard, start to sample, sample to end
@@ -676,6 +750,54 @@ async def can_broken_trailer(dut):
         got = await b.talk({}, {0: 9}, limit=2000)
         assert got[0] == can_heard(0x2AA, b"\xf0") + can_heard(0x2AB), (dirty, got)
         await b.clocks(3000); await b.clean(0)
+    node.dirty = 8; node.queue.append((0x155, b"\x0f"))            # the last bit of the end: a receiver takes the frame
+    got = await b.talk({}, {0: 5}, limit=2000); assert got[0] == can_heard(0x155, b"\x0f"), got
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_sender_needs_a_clean_end(dut):
+    """Somebody spoils the end of an acknowledged frame, down to its very last bit: it was not delivered."""
+    b = await bench(dut); await b.load("can")
+    node = CanNode(None, 240); b.devices.append(CanTransceiver(0, 1, node))
+    await b.run(0, A, [0, 0, 1], CAN_250K)
+    for dirty in (None, 1, 2, 7, 8, None):
+        node.dirty_rx = dirty; await b.write(TX, can_message(0x123, b"\x55"), 0); await b.clocks(90 * 240)
+        s = (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF)
+        assert s == (0 if dirty is None else FAULT), (dirty, hex(s)); await b.write(STATUS, [0], 0)
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_back_to_back(dut):
+    """With the next message ready, the gap is three bits, and at most eight clocks more, at both speeds."""
+    b = await bench(dut); await b.load("can")
+    for d in (CAN_250K, CAN_125K):
+        bit = d[1] + d[2]; node, rec = CanNode(None, bit), Recorder(1); b.devices[:] = [rec, CanTransceiver(0, 1, node)]
+        await b.run(0, A, [0, 0, 1], d)
+        one, two = can_message(0x123), can_message(0x2A5, b"\x3c"); await b.write(TX, one, 0)
+        start = None
+        while start is None:
+            await b.clocks(100); start = next((n for n, v in rec.ev if not v), None)
+        frame = len(node.bits(0x123, b"")) + 10                    # with delimiters, acknowledge and end
+        await b.send(0, two); await b.clocks((frame + 75) * bit)
+        assert node.log == [(0x123, b"", True), (0x2A5, b"\x3c", True)], node.log
+        again = next(n for n, v in rec.ev if not v and n > start + frame * bit) - start - (frame + 3) * bit
+        assert 0 <= again <= 8, (start, bit, again)                # A drops the start bit as soon as it can
+        await b.clean(0)
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_waits_for_somebody_elses_frame(dut):
+    """The next message arrives in the middle of another node's frame, wherever: it has to wait for the end."""
+    b = await bench(dut); await b.load("can")
+    node = CanNode(None, 240)                                      # and one more to acknowledge it: A doesn't
+    b.devices.append(CanTransceiver(0, 1, node, CanNode(None, 240)))
+    await b.run(0, A, [0, 0, 1], CAN_250K)
+    for at in (3, 30, 47, 61, 77, 90):                             # bits into it; 0x7c has runs of five ones
+        node.log.clear(); await b.write(TX, can_message(0x123), 0); await b.clocks(75 * 240)
+        node.queue.append((0x123, bytes([0x7C] * 8))); await b.clocks(at * 240)
+        await b.write(TX, can_message(0x124), 0); await b.clocks(240 * 240)
+        assert node.log == [(0x123, b"", True), "sent", (0x124, b"", True)], (at, node.log)
+        await b.clean(0)
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")
@@ -756,7 +878,7 @@ async def onewire_device(dut):
 async def ps2_device(dut):
     b = await bench(dut); await b.load("ps2")
     dev, data = Ps2Host(0, 1), [0x1C, 0xF0, 0x00, 0xFF, 0x5A]; b.devices.append(dev)
-    for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0, 1], (60, 120, 0), od=3)
+    for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0, 1], (60, 120, 24), od=3)
     got = await b.talk({0: data}, {1: 5, 2: 5})
     assert got[1] == got[2] == [(0, x) for x in data], got
     assert dev.got == data and not dev.errors
@@ -769,9 +891,24 @@ async def ps2_inhibit(dut):
     b = await bench(dut); await b.load("ps2")
     q = 1200                                                       # 20 us
     dev = Ps2Host(0, 1, [(0, 30 * q), (52 * q, 60 * q)]); b.devices.append(dev)
-    await b.run(0, A, [0, 1], (q, 2 * q, 0), od=3); await b.write(TX, [0x1C, 0xF0, 0x5A], 0)
+    await b.run(0, A, [0, 1], (q, 2 * q, 24), od=3); await b.write(TX, [0x1C, 0xF0, 0x5A], 0)
     await b.clocks(220 * q)
     assert dev.got == [0x1C, 0xF0, 0x5A] and not dev.errors, (dev.got, dev.errors)
+    # Stop it for 150 us at any point of a byte, counted in falling edges and quarter periods after them.
+    # Until the eleventh edge the host has no byte, so it must come again; after that it must not.
+    rec = Recorder(3); b.devices.append(rec)
+    for edges in (1, 5, 9, 10, 11):
+        for late in (1, 5, 9, 13):                                 # of 16 parts of a clock period
+            await b.clocks(20 * q); rec.ev.clear(); dev.got.clear(); dev.bits.clear(); dev.inhibit = ()
+            await b.write(TX, [0xA5], 0); falls = 0
+            while falls < edges:
+                await b.clocks(20); falls = sum(not e & 1 and p & 1 for (_, p), (_, e) in zip([(0, 3)] + rec.ev, rec.ev))
+            dev.inhibit = [(b.n + late * q // 4, b.n + late * q // 4 + 9000)]
+            await b.clocks(75 * q); assert dev.got == [0xA5] and not dev.errors, (edges, late, dev.got, dev.errors)
+    # data changes 5 us or more after the clock rises, and as long before it falls
+    clock = [n for (_, p), (n, e) in zip(rec.ev, rec.ev[1:]) if (p ^ e) & 1]
+    for (_, p), (n, e) in zip(rec.ev, rec.ev[1:]):
+        if (p ^ e) & 2 and p & 1: assert all(abs(n - c) >= 300 for c in clock), n
     await b.clean(0)
 
 
@@ -779,7 +916,7 @@ async def ps2_inhibit(dut):
 async def ps2_host(dut):
     """From a reference device; then a byte with the wrong parity raises the fault flag."""
     b = await bench(dut); await b.load("ps2")
-    await b.run(0, B, [0, 1], (60, 120, 0), od=3)
+    await b.run(0, B, [0, 1], (60, 120, 24), od=3)
     b.devices.append(Ps2Device(0, 1, 60, [0xE0, 0x75, 0x07], b.n + 400))
     assert (await b.talk({}, {0: 3}))[0] == [(0, 0xE0), (0, 0x75), (0, 0x07)]
     await b.clocks(300); await b.clean(0)

@@ -71,6 +71,9 @@ def assemble(text, origin=0, defs=None, shared=True):
         words.append(w)
     if origin + len(words) > 1024:
         raise AsmError("program does not fit in 1024 words")
+    for i, w in enumerate(words):
+        if w >> 12 >= 12 and (w & 1023) - origin >= len(words):
+            raise AsmError(f"line {prog[i][0]}: {prog[i][2]!r}: branches to the end, where there is no instruction")
     if shared:
         for i, why in check_shared(words, origin, apart):
             raise AsmError(f"line {prog[i][0]}: {prog[i][2]!r}: {why}")
@@ -114,7 +117,9 @@ def check_shared(words, origin=0, apart=()):
     2. A burst needs a shared bit count in c.
     3. T is private at the start, after anc, and after an edge with a timeout, until the next edge without
        one. Nothing may be sampled at an offset from it in between.
-    4. A shared step has to be within reach of every branch: a party in a loop of its own is lost.
+    4. After such a branch every party has to arrive at a shared step. A loop on the way must be one that
+       ends: it counts down with djnz, or pulls bytes for the party that is in it.
+    5. After an offer, F says which edge comes next, so the party that offers must make that very edge.
     None of them applies to the instructions in `apart`, but whatever those change is private after.
     """
     n, R = len(words), {i: r for r, i in REG.items()}
@@ -154,6 +159,8 @@ def check_shared(words, origin=0, apart=()):
             q.discard("f")
         elif op == 8:
             q.discard("f")                    # it may have been empty, or left half of a register alone
+            if w & 1 and "sa" in priv:        # lsb first, bit 0 is an old bit 8
+                q.add("sa0")
             q.add("o")                        # the parties shift their own; a monitor doesn't
         elif op == 11:
             q.discard("b")
@@ -182,6 +189,12 @@ def check_shared(words, origin=0, apart=()):
         if op in (9, 10):
             rd = R[(w >> 4 if op == 9 else w >> 9) & 7]
             return {rd, "sa0"} if rd == "sa" else {rd}
+        if op == 7:
+            return set() if w >> 9 & 1 else {"o", "f"}
+        if op == 3:
+            return set() if w >> 3 & 3 else {"o"}
+        if op in (4, 8, 11):
+            return {"sa", "sb", "sa0", "b"} | (set() if op == 4 else {"o", "f"})
         return {"c"} if op >= 12 and w >> 10 & 15 == BR["djnz"] else set()
 
     def reach(starts, stop=None):             # untimed walk: (nodes passed, shared steps met)
@@ -196,6 +209,94 @@ def check_shared(words, origin=0, apart=()):
                 seen.add(i)
                 todo += [j for j in succ(i) if j != stop]
         return seen, met
+
+    def moves(i, me):                         # where party me goes from i: A, B, monitor (M), or A or B that quit
+        w, op = words[i], words[i] >> 12
+        name = {v: k for k, v in BR.items()}.get(w >> 10 & 15) if op >= 12 else None
+        out = succ(i)
+        if name in ("bA", "bnotA"):
+            to, on = (w & 1023) - origin, i + 1
+            out = [j for j in [to if (me == "A") == (name == "bA") else on] if 0 <= j < n]
+        them = [me]
+        if op == 0 and w >> 4 & 15 in (CTL["quit"], CTL["clr"]) and me != "M":
+            if (w >> 10 & 3) in (2, "AB".index(me[0])):
+                them = [me[0]] if w >> 4 & 15 == CTL["clr"] else [me[0], me[0] + "-"]
+        return [(j, p) for j in out for p in them]
+
+    here, todo = set(), [(0, p) for p in "ABM"] if n else []      # which parties can be at which instruction
+    while todo:
+        at = todo.pop()
+        if at not in here:
+            here.add(at)
+            todo += moves(*at)
+
+    def stuck(i):                             # after a private branch, can a party go round for ever? (rule 4)
+        succs, todo = {}, [at for at in here if at[0] == i]
+        while todo:
+            at = todo.pop()
+            if at not in succs:
+                succs[at] = [] if step(at[0]) else moves(*at)
+                todo += succs[at]
+        good = {at for at in succs if step(at[0])}            # those that can arrive
+        while more := {at for at, js in succs.items() if at not in good and good & set(js)}:
+            good |= more
+        if len(good) < len(succs):
+            return True
+
+        def ends(j, me):                      # an instruction that no loop passes for ever
+            w, op = words[j], words[j] >> 12
+            return j in apart or (op == 7 and not w >> 9 & 1 and "AB"[w >> 10 & 1] == me) or (
+                op >= 12 and w >> 10 & 15 == BR["djnz"])
+        left = {at: [k for k in js if not ends(*k)] for at, js in succs.items() if not ends(*at)}
+        while free := [at for at, js in left.items() if not any(k in left for k in js)]:
+            for at in free:
+                del left[at]
+        if left:
+            return True
+        # djnz ends a loop only if nothing in the loop sets c again
+        for at in succs:
+            if words[at[0]] >> 12 >= 12 and words[at[0]] >> 10 & 15 == BR["djnz"] and at[0] not in apart:
+                def beyond(start, forward):
+                    seen, todo = set(), [start]
+                    while todo:
+                        a = todo.pop()
+                        for b in succs[a] if forward else [x for x in succs if a in succs[x]]:
+                            if b not in seen:
+                                seen.add(b)
+                                todo.append(b)
+                    return seen
+                loop = beyond(at, True) & beyond(at, False)
+                if any("c" in writes(j) and words[j] >> 12 < 12 for j, _ in loop):
+                    return True
+        return False
+
+    def unkept(i):                            # offer i: does each value of F lead to the edge it stands for? (rule 5)
+        w = words[i]
+        who, l1, l2 = w >> 10 & 3, w >> 8 & 3, w >> 6 & 3
+        for f in (0, 1):
+            for b in (0, 1):
+                line, v = (l1, w >> 5 & 1) if not f else (l2, 1 - b if w >> 3 & 1 else w >> 4 & 1)
+                seen, todo = set(), [i + 1]
+                while todo:
+                    j = todo.pop()
+                    if j in seen:
+                        continue
+                    seen.add(j)
+                    if j >= n:
+                        return True
+                    x, op = words[j], words[j] >> 12
+                    if step(j):
+                        if op != 1 or x >> 10 & 3 != who or x >> 8 & 3 != line or x >> 5 & 1 != v:
+                            return True
+                        continue
+                    if j in apart or "f" in writes(j) or op in (2, 3) and x >> 8 & 3 in (l1, l2):
+                        return True
+                    known = {BR["bf"]: f, BR["bnf"]: 1 - f, BR["b1"]: b, BR["b0"]: 1 - b}.get(x >> 10 & 15) if op >= 12 else None
+                    nexts = succ(j) if known is None else [(x & 1023) - origin if known else j + 1]
+                    if not nexts:
+                        return True
+                    todo += nexts
+        return False
 
     def private(i, priv):
         w = words[i]
@@ -213,7 +314,7 @@ def check_shared(words, origin=0, apart=()):
         op = words[i] >> 12
         if i in apart:
             for j in succ(i):
-                out = priv | writes(i) | {"t", "f", "b"} | ({"sa", "sb", "sa0"} if op in (4, 8, 11) else set())
+                out = priv | writes(i) | {"t", "f", "b"}
                 if j not in state or not out <= state[j]:
                     state[j] = state.get(j, set()) | out
                     todo.append(j)
@@ -222,9 +323,11 @@ def check_shared(words, origin=0, apart=()):
             bad[i] = "the bit count in c is private to one party"
         if (op in (8, 11) or op in (4, 5) and words[i] >> 6 & 3) and "t" in priv:
             bad[i] = "samples at a T that is private (from the start, anc or a timeout): an edge must come first"
+        if op == 6 and unkept(i):
+            bad[i] = "an offer has to be followed by the edge that F stands for: the first for 0, the second for 1"
         if op >= 12 and private(i, priv):
             seen, met = reach(succ(i))
-            if any(not reach([j])[1] for j in seen):
+            if any(not reach([j])[1] for j in seen) or stuck(i):
                 bad[i] = "tests something only one party knows, and may send it where no shared step follows"
             elif len(met) > 1:
                 where = ", ".join(f"{origin + m:#05x}" for m in sorted(met))

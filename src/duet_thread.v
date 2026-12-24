@@ -50,7 +50,7 @@ module duet_thread (
     output reg  [15:0] map,
 `ifdef FORMAL
     output wire [`DUET_F_THREAD-1:0] f_state,
-    output wire [155:0] f_key,
+    output wire [158:0] f_key,
     input  wire         f_load,      // start from f_init: lockstep.sv only, tied low in duet_core
     input  wire [143:0] f_init,
 `endif
@@ -193,7 +193,7 @@ module duet_thread (
   wire        lend  = lines[map[{ln ^ bda ^ bdb, 2'b00} +: 4]];
   wire        level = phase ? !blead : blead;                 // the level the next edge brings
   wire        brun  = busy && bst && (bs == B_RUN);
-  wire        bquit = busy && bst && bstm && !bclk && lend && !pusha && !pushb
+  wire        bquit = busy && bst && bstm && !bclk && lend && bs != B_DRAIN
                       && !(brun && lck == level && phase);
   wire        bedge = brun && (bclk ? due : (lck == level)) && !bquit;
   wire        btake = bedge && (phase == bcpha);              // this edge samples
@@ -222,6 +222,11 @@ module duet_thread (
       busy <= 0; fresh <= 0; armed <= 0; kind <= 0; tgt <= 0; ln <= 0; ln2 <= 0; tosel <= 0;
       v <= 0; v2 <= 0; tog <= 0; rel <= 0; wired <= 0; hard <= 0; chk <= 0; lsb <= 0; strm <= 0;
       drv_oe <= 0; drv_val <= 0;
+`ifdef FORMAL
+    end else if (f_load) begin
+      {role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
+      run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0; far <= 1'b0; old <= 1'b0;
+`endif
     end else begin
       // new errors win over a clear in the same cycle
       if (clr_flags) begin fault <= 0; late <= 0; ovf <= 0; end
@@ -277,7 +282,9 @@ module duet_thread (
             busy <= 1'b0; bst <= 1'b0; if (bstm) f <= 1'b1;
           end
           if (bquit) begin                                   // the end line rose
-            busy <= 1'b0; bst <= 1'b0; f <= 1'b1; synced <= 1'b1; t <= nowl; old <= 1'b0;
+            if (pusha || pushb) bs <= B_DRAIN;               // hand over the last byte first
+            else begin busy <= 1'b0; bst <= 1'b0; end
+            f <= 1'b1; synced <= 1'b1; t <= nowl; old <= 1'b0;
             if (talks) drv_oe[bln] <= 1'b0;                  // another target may be next
             if (ns != 4'd7) fault <= 1'b1;                   // in the middle of a byte
           end
@@ -338,6 +345,7 @@ module duet_thread (
             else begin
               busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_WAIT;
               tgt <= t; tosel <= ir[3:2];
+              if (ir[3:2] != 2'd0 && old) late <= 1'b1;        // a timeout from a T that has moved
             end
           end
           4'd2: begin                                                          // SET / REL
@@ -373,6 +381,8 @@ module duet_thread (
             if (deliver && rx_full) ovf <= 1'b1;                               // PUSH
           end
           4'd9: begin                                                          // ALU
+            // T has moved, so whatever is computed from it is not what the others get
+            if (acts && old && (ir[3:1] == 3'd7 || (ir[6:4] == 3'd7 && ir[9:7] != 3'd0))) late <= 1'b1;
             if (ir[9:7] == 3'd5 || ir[9:7] == 3'd6) f <= acts && alu_f;
             else if (acts) case (ir[6:4])
               3'd0: o <= alu_y; 3'd1: sa <= alu_y; 3'd2: sb <= alu_y; 3'd3: c <= alu_y;
@@ -419,12 +429,6 @@ module duet_thread (
         3'd6: k   <= cfg_wd;
         default: y <= cfg_wd;
       endcase
-`ifdef FORMAL
-      if (f_load) begin
-        {role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
-        run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0; far <= 1'b0; old <= 1'b0;
-      end
-`endif
     end
   end
 
@@ -435,7 +439,7 @@ module duet_thread (
       busy, fresh, armed, kind, tgt, ln, ln2, tosel, v, v2, tog, rel, wired, hard, chk, lsb, strm,
       bst, bstm, bcpha, blead, bclk, bs, bda, bdb, bdt, phase, need, pusha, pushb, nd, ns, smp,
       drv_oe, drv_val};
-  assign f_key = {o, c, d3, d2, d1, map, sb, sa, t, synced, muted, ended, f, late, busy, run, role, od[0], 1'b0, bst};
+  assign f_key = {b, lst, x[0], o, c, d3, d2, d1, map, sb, sa, t, synced, muted, ended, f, late, busy, run, role, od[0], 1'b0, bst};
 `endif
 
   always @* case (cfg_addr)

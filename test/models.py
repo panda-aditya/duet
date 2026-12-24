@@ -57,18 +57,19 @@ class SpiTarget:
 
 class SpiController:
     """Any mode, no gaps between bytes. `half` clocks per half period, `lead` from select to the first
-    clock edge. With `cut`, chip select rises after that many clock edges."""
-    def __init__(self, sck, mosi, miso, cs, half, data, start, mode=0, lead=None, cut=None):
+    clock edge. With `cut`, chip select rises after that many clock edges, and `lag` clocks later than usual."""
+    def __init__(self, sck, mosi, miso, cs, half, data, start, mode=0, lead=None, cut=None, lag=0):
         self.p, self.half, self.cpol, self.cpha = (sck, mosi, miso, cs), half, mode >> 1, mode & 1
         self.start, self.t0 = start, start + (half if lead is None else lead)
         self.bits = [b >> (7 - i) & 1 for b in data for i in range(8)]
         self.edges = 2 * len(self.bits) if cut is None else cut
+        self.up = self.t0 + (self.edges + 1) * half + lag
         self.sampled, self.done, self.last = [], False, -1
 
     def step(self, n, pads, drive):
         sck, mosi, miso, cs = self.p
         h = (n - self.t0) // self.half if n >= self.t0 else -1     # index of the latest clock edge
-        drive(cs, 0 if n >= self.start and h <= self.edges else 1)
+        drive(cs, 0 if self.start <= n < self.up else 1)
         i = min(h, self.edges - 1)
         drive(sck, (i >= 0 and i % 2 == 0) ^ self.cpol)
         k = i // 2 if self.cpha else (i + 1) // 2
@@ -126,7 +127,8 @@ class I2cTarget:
 class I2cController:
     """Runs messages, joined by repeated STARTs and ended by a STOP. Each is (address byte, data to
     write or number of bytes to read). Waits for a stretched clock. Notes ACKs and what it reads.
-    With false_start, breaks off the first address after that many bits with a repeated START."""
+    With false_start, breaks off the first address after that many bits with a repeated START; 9: it sends all of
+    somebody else's address, and the START comes while the clock is high for the acknowledge."""
     def __init__(self, scl, sda, quarter, messages, start, false_start=0):
         self.false_start = false_start
         self.pin, self.q, self.messages, self.start = (scl, sda), quarter, messages, start
@@ -165,7 +167,7 @@ class I2cController:
     def run(self):
         if self.false_start:
             self.out[1] = 0; yield from self.wait(2 * self.q); self.out[0] = 0
-            for i in range(self.false_start): yield from self.bit(self.messages[0][0] >> 7 - i & 1)
+            for i in range(min(self.false_start, 8)): yield from self.bit((self.messages[0][0] ^ 0x42 * (self.false_start > 8)) >> 7 - i & 1)
         for i, (addr, body) in enumerate(self.messages):
             if i or self.false_start:                                                # repeated START
                 yield from self.wait(self.q); self.out[1] = 1
@@ -466,7 +468,8 @@ class CanNode:
     what it hears. On one open-drain wire, or behind a CanTransceiver. Bit time in clocks, any fraction."""
     def __init__(self, pin, bit, queue=(), ack=True, spoil=False):
         self.pin, self.bit, self.queue, self.ack, self.spoil = pin, bit, list(queue), ack, spoil
-        self.dirty = None                                         # make this bit after the CRC dominant
+        self.dirty = None                                         # make this bit after the CRC dominant,
+        self.dirty_rx = None                                      # or this one of somebody else's frame
         self.out, self.next, self.prev, self.phase, self.sampled, self.log = 1, 1, 1, 0, False, []
         self.quiet = 0
         self.script = self.run(); next(self.script)
@@ -523,7 +526,7 @@ class CanNode:
             if stuff and b == raw[-1]: self.next = 1; self.log.append("stuff error"); return
             if not stuff: got.append(b)
             raw.append(b)
-        good, dirty = can_crc(got[:-15]) == got[-15:], self.dirty if tx else None
+        good, dirty = can_crc(got[:-15]) == got[-15:], self.dirty if tx else self.dirty_rx
         self.next = int(dirty != 0); yield                         # CRC delimiter
         self.next = int(tx is not None or not good or not self.ack); acked = not (yield)
         for i in range(1, 9):                                      # ACK delimiter, end of frame

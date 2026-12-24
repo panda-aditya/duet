@@ -17,7 +17,10 @@
 ; A's fault flag means the frame was not delivered: arbitration lost, no acknowledge, a bus error or a
 ; byte that came too late.
 ; A never acknowledges, not even a frame it lost to. A complete node is two threads, A and B, on the same
-; pins. That B also acknowledges its own A's frames, so A's "no acknowledge" then says nothing.
+; pins. That B also acknowledges its own A's frames, so A's "no acknowledge" then says nothing: such a node
+; can't tell whether anyone else is there.
+; A's next message follows a frame directly if its first byte is in the queue by the time the frame ends.
+; Otherwise A looks for an idle bus again.
 ; TXD needs a pull-up: A lets go of it when it drops out.
 .line sof 0
 .line tx  1
@@ -60,11 +63,10 @@ ok@:
 
         ldi     k 11
         set.A   tx 1
-next:   ldi     x 0
-        ldi     sa 0
-        ldi     sb 1
-        pull.A
+next:   pull.A
         anc.A
+ready:  ldi     x 0
+        ldi     sb 1
         mov     c k             ; bits the bus has to be idle first
 .apart                          ; a new sender has to find the bus idle first, whatever others do
         set.B   tx 1 +d3        ; the end of an acknowledge
@@ -77,8 +79,12 @@ idle:   set.A   tx 1 +d3
 look:   chk     rx 1 +d2
         bf      busy
         djnz    idle
+        bnotA   go              ; the others listen from here: a fast sender may be a little early
+        set.A   tx 1 +d3        ; to the end of the last idle bit
+go:
 .together
-        edge.A  sof 0 +d1       ; the start bit: everyone takes the time from here
+        edge.A  sof 0           ; the start bit: everyone takes the time from here
+        ldi     sa 0
         ldi     k 0x1e
         ldi     c 2
         get.B   rx +d2
@@ -172,5 +178,18 @@ drop:   pull.A                  ; the frame was lost: so is the rest of its mess
         bnlast  drop
 gone:   clr
         fault.A
-done:   clr
         jmp     next
+.apart
+done:   set.A   tx 1 +d3        ; the last bit of the end of the frame matters to its sender only
+        chk     rx 1 +d2
+        clr
+        bnf     sent
+        fault.A
+        ldi     k 11
+        jmp     next
+sent:   ldi     k 3             ; all that is left of the gap
+        pull.A  nb
+        bnf     ready
+        ldi     k 11            ; nothing to send yet, and the bus may be taken before there is
+        jmp     next
+.together

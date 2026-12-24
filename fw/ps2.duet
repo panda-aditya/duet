@@ -1,5 +1,6 @@
 ; PS/2, device to host. A is the device (it makes the clock), B the host.
-; Open drain (set od = 0b0011). d1 = quarter period, d2 = half period (30 to 50 us).
+; Open drain (set od = 0b0011). d1 = quarter period, d2 = half period (30 to 50 us), d3 = 24 clocks or a little
+; more: how long before the last clock A looks whether the host lets it.
 ; A host that holds the clock low keeps A from starting, and if it does so during a byte, A sends that
 ; byte again. A's k holds the byte meanwhile. (A monitor then loses its place: restart it.)
 ; Start bit, 8 data bits LSB first, odd parity, stop bit. Data is read on the falling clock.
@@ -25,12 +26,14 @@ free:   chk     clk 1 +d1
         set.A   dat 0           ; start bit
         edge.A  clk 0 +d1
         edge.A  clk 1 +d2
+        chk     clk 1 +d1       ; still low: the host stops us
+        bf      stop
 bit:    put.A   dat lsb
         edge.A  clk 0 +d1
         get.A   dat lsb
         crc     x y lsb         ; with y = 1: x bit 0 ^= bit
         edge.A  clk 1 +d2
-        chk     clk 1 +d1       ; still low: the host stops us
+        chk     clk 1 +d1
         bf      stop
         djnz    bit
         put.A   dat x           ; parity
@@ -38,11 +41,19 @@ bit:    put.A   dat lsb
         get.B   dat
         crc     x y lsb         ; 0 if it is right
         edge.A  clk 1 +d2
+        chk     clk 1 +d1
+        bf      stop
+        set.A   dat 1           ; stop bit
+.apart
+        bnotA   last
+        chk     clk 1 +d1       ; A's last chance: once this clock falls, the host has the byte
+        bf      stop
+last:
+.together
+        edge.A  clk 0 +d3
+        get.B   dat
         ldi     y 0
         cmp     x y
-        set.A   dat 1 +d1       ; stop bit
-        edge.A  clk 0 +d1
-        get.B   dat
         edge.A  clk 1 +d2
         push.A  hi
         b0      bad

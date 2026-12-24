@@ -2,8 +2,9 @@
 ; Open drain (set od = 1). d1 = 6 us, d2 = 48 us, d3 = 430 us.
 ; A message is the bytes of one transaction; A sends 0xff where it wants to read. Each ends in a reset.
 ; B gives one byte per byte on the wire, 0xff to listen, the last one tagged RESTART.
-; A receives what it reads. B receives what A writes. A monitor gets both views of every byte: what the line
-; said when A looks (stream B, right for both directions) and when a device does (stream A).
+; A receives what it reads. B receives what A writes. A monitor gets both views of every byte: stream B is the
+; line after 12 us, when A looks: use it for what a device says. Stream A is the line after 30 us, when a device
+; looks: use it for what A says. (A may hold a 1 low for up to 15 us, and a device may let go of a 0 after 15.)
 .line dq 0
 
         set.A   dq 1
