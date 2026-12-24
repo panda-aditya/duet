@@ -433,6 +433,21 @@ ROM = [0x28, 0xFF, 0x64, 0x1D, 0x92, 0x16, 0x05, 0xA1]
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
+async def words_of_any_length(dut):
+    """1 to 8 bit words at 7.5 MHz through a shift register of that length: each comes back a word later."""
+    for n in (1, 3, 5, 8):
+        b = await bench(dut); await b.load("bits")
+        dev = ShiftRegister(0, 1, 2, 3, n); b.devices.append(dev)
+        words = [random.Random(n).randrange(1 << n) for _ in range(6)]
+        for t, role in ((2, MONITOR), (0, A)): await b.run(t, role, [0, 1, 2, 3], (4, 24, 0), k=n)
+        got = await b.talk({0: [w << 8 - n for w in words]}, {0: 6, 2: 12}, burst=1)
+        assert dev.latched == words, (n, dev.latched)
+        assert got[0] == [(1, w) for w in [0] + words[:-1]], (n, got[0])
+        assert got[2] == [x for w, r in zip(words, [0] + words) for x in ((0, w), (1, r))], (n, got[2])
+        await b.clean(0, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
 async def onewire_controller(dut):
     """READ ROM from a reference device, watched by a monitor; then again with nobody there."""
     b = await bench(dut); await b.load("onewire")

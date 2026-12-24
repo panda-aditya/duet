@@ -426,6 +426,22 @@ class SwdHost(Script):
             for _ in range(8): yield from self.clock(0)
 
 
+class ShiftRegister:
+    """n bits. Shifts in on rising clock edges, its last bit goes out on falling ones; latches as cs rises."""
+    def __init__(self, sck, din, dout, cs, n):
+        self.p, self.n, self.reg, self.latched, self.prev = (sck, din, dout, cs), n, 0, [], (0, 1)
+        self.out = 0
+
+    def step(self, n, pads, drive):
+        sck, din, cs = (pads >> self.p[i] & 1 for i in (0, 1, 3))
+        if not cs:
+            if sck and not self.prev[0]: self.reg = (self.reg << 1 | din) & ((1 << self.n) - 1)
+            if not sck: self.out = self.reg >> self.n - 1
+            drive(self.p[2], self.out)
+        elif not self.prev[1]: self.latched.append(self.reg)
+        self.prev = sck, cs
+
+
 class Recorder:
     """Every pad change on the chosen pins, with its clock number."""
     def __init__(self, mask):
