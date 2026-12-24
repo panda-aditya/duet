@@ -29,8 +29,18 @@ Strong public entries already cover the obvious ground, so don't compete on it:
 | kdp1965/ihp-um-janestreet-prism | Verilog state machines compiled to tables, CAN, 10BASE-T, USB low speed, VGA |
 | varrahan/protocol-emulator | USB low-speed and 10 Mbit Ethernet packet engines |
 
-I searched these four and arshadri/ips-janestreet-competition for the choreography idea and found nothing.
-That was a keyword search of five repos, not of the whole field. Search again before the write-up claims novelty.
+**One program for every role is not new, and the write-up must not say it is.** A second search on 24 Dec (keywords in the
+READMEs of 213 repos found on GitHub, then the closest ones read) found other entries built on it:
+
+| Entry | The same idea, and what else it has, by its own README |
+|---|---|
+| lblommesteyn/relwire (commits from 3 Oct) | one binary, the role is a register, for controller, target and observer; names choreographic programming as its root; timing certificates |
+| Parthiv191/JS-ASIC | one owner-labelled program for controller, target or monitor; 29 protocols; FPGA runs; passes precheck at 40 MHz; learning bus fuzzer |
+| Watcher-ux/protoemu-lab-b | one program for A, B or monitor, with proofs that both ends agree; two messages on one wire. It also cites work from 2002 and 2026 |
+
+What may still set Duet apart, not yet checked against them: all parties proved to hold the same T, samples and F after every
+step, with `LATE` exactly when one can't; the proof that no thread can disturb another; an assembler that refuses programs whose parties
+could part unnoticed.
 
 ## What works
 
@@ -116,7 +126,8 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 ## Next steps
 
 1. A layout that passes timing, precheck and the gate-level tests (see Layout).
-2. Search the field again before claiming novelty: only five repos were searched, by keyword.
+2. Decide what sets Duet apart, now that its central idea turns out to be shared (see "The idea"). Read the three closest
+   entries' code and proofs before claiming anything against them.
 3. **Write-up**, in Aditya's own words, once the design is finished, with the design understood well enough to defend.
    By 16 Jan, then two days' margin.
 4. Before submitting: make the repo public, enable Pages (the `viewer` job needs it), fill in the submission form.
