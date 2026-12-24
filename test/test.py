@@ -46,7 +46,7 @@ class Bench:
             for dev in self.devices: dev.step(self.n, pads, drive)
             d.ext_oe.value, d.ext_val.value = oe, val
 
-    async def clocks(self, n): await Timer(round(n * PERIOD, 3), unit="ns")
+    async def clocks(self, n): await Timer(round(n * PERIOD * 1000), unit="ps")
 
     async def xfer(self, words):
         """One chip-select on the host port; returns the words read back."""
@@ -138,6 +138,32 @@ async def host_port(dut):
         await b.write(CFG, [5 * t + i for i in range(6)], t, PC)
     for t in range(4):
         assert await b.read(CFG, 6, t, PC) == [5 * t + i for i in range(6)]
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def host_port_timing(dut):
+    """The limits in docs/info.md, at arbitrary phases to the clock: 4 clocks for each half of SCK, for chip select
+    high, before the first and after the last SCK; data stable from 1 clock before to 2 after the rising edge."""
+    b = await bench(dut); rnd = random.Random(3); ui = dut.ui_in
+
+    async def xfer(words):
+        out = []; ui.value = 0; await b.clocks(rnd.uniform(4, 5))
+        for w in words:
+            for i in range(15, -1, -1):
+                m, junk, low, high = (w >> i & 1) << 2, rnd.getrandbits(1) << 2, rnd.uniform(4, 6), rnd.uniform(4, 6)
+                ui.value = junk; await b.clocks(low - 1); ui.value = m; await b.clocks(1)
+                out.append(int(dut.uo_out.value[0]))
+                ui.value = m | 1; await b.clocks(2); ui.value = junk | 1; await b.clocks(high - 2)
+        ui.value = 0b010; await b.clocks(rnd.uniform(4, 5))
+        return pack16(out)
+    for _ in range(12):
+        n, at, data = rnd.randint(1, 5), rnd.randrange(900), [rnd.getrandbits(16) for _ in range(5)]
+        await xfer([header(1, PROG, 0, at), *data[:n]])
+        assert (await xfer([header(0, PROG, 0, at)] + [0] * (n + 1)))[2:] == data[:n]
+        await xfer([header(1, CFG, 1, D1), data[4]]); assert (await xfer([header(0, CFG, 1, D1), 0, 0]))[2] == data[4]
+
+
+def pack16(bits): return [int("".join(map(str, bits[i:i + 16])), 2) for i in range(0, len(bits), 16)]
 
 
 @cocotb.test(timeout_time=4, timeout_unit="ms")
