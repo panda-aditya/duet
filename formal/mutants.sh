@@ -48,12 +48,15 @@ shift_loses_a_bit|duet_thread.v|else      sa <= lsb ? {l1, sa[15:1]}|else      s
 bit_register_wrong|duet_thread.v|b <= l1;|b <= !l1;|sim|get
 monitor_drives_for_all|duet_thread.v|mine  = acts && talks;|mine  = acts;|sim|set
 offer_waits_twice|duet_thread.v|end else if (synced) synced <= 1'b0;|end else if (1'b0) synced <= 1'b0;|sim|offer
-frame_sampled_late|duet_thread.v|cph <= ctrans ? {1'b0, bdt[15:1]} - 16'd1|cph <= ctrans ? bdt - 16'd1|sim|frame
+frame_sampled_late|duet_thread.v|cph <= ctrans ? chalf :|cph <= ctrans ? bdt[14:0] - 15'd1 :|sim|frame
 frame_keeps_stuffed_bit|duet_thread.v|end else if (rones >= clim) begin|end else if (rones >= clim && rbit) begin|sim|frame
 frame_stuffs_too_late|duet_thread.v|clim   = cflag ? 3'd5 : 3'd6;|clim   = 3'd6;|sim|frame
-frame_end_forgets_input_delay|duet_thread.v|cidle <= 1'b0; t <= nowl;|cidle <= 1'b0; t <= now;|sim|frame
+frame_end_forgets_input_delay|duet_thread.v|begin\n            cdone <= 1'b1; t <= nowl;|begin\n            cdone <= 1'b1; t <= now;|sim|frame
 frame_joins_sync_wrongly|duet_thread.v|if (ctrans && chunt && !cflag) cprev <= clast;|;|sim|frame
 frame_monitor_drives|duet_thread.v|csend <= mine;|csend <= mine + role[1];|sim|frame
+frame_loses_its_last_bit|duet_thread.v|chn[0] && rn == 3'd7|1'b0|sim|frame
+frame_crc_takes_in_the_pid|duet_thread.v|rn <= rn + 3'd1;\n        if (cany|rn <= rn + 3'd1;\n        if (1'b1 + cany|sim|frame
+frame_first_byte_unmarked|duet_thread.v|cpfirst <= !cany;|cpfirst <= 1'b0;|sim|frame
 LIST
 }
 # Only a counterexample or a wrong simulation counts as caught.

@@ -108,6 +108,9 @@ def _expand(text):
             yield from put(no, raw)
 
 
+PARTS = {"sa": {"sa0"}, "sb": {"sbl"}}         # bit 0 of sa and the low byte of sb are followed on their own
+
+
 def check_shared(words, origin=0, apart=()):
     """Can the parties disagree about where they are in the program? Return [(index, reason)].
 
@@ -149,7 +152,10 @@ def check_shared(words, origin=0, apart=()):
         if op == 0 and w >> 4 & 15 == CTL["anc"]:
             q.add("t")
         elif op == 0 and w >> 7 & 1:              # frame: all see the same bits, its end, and make the same crc of them
-            q -= {"t", "f", "b", "sb"}        # sa keeps old bits if the frame was short
+            q -= {"t", "f", "b"}
+            (q.add if "sbl" in priv else q.discard)("sb")     # its old low byte moves up
+            q.discard("sbl")
+            (q.add if "sa" in priv else q.discard)("sa0")     # sa keeps old bits if the frame was short
             (q.add if "y" in priv else q.discard)("x")
             q.add("o")
         elif op == 1:
@@ -157,6 +163,8 @@ def check_shared(words, origin=0, apart=()):
             q = q | {"t", "f"} if w >> 2 & 3 else q - {"t"}
         elif op == 4:
             q.discard("b")                    # one shared bit does not make the rest of a word shared
+            if who == PARTY["B"] and w >> 5 & 1 and "sb" in priv:
+                q.add("sbl")
             if who == PARTY["A"]:             # sa0 is bit 0 of sa, all that bsa1 and bsa0 look at
                 (q.add if w >> 5 & 1 and "sa" in priv else q.discard)("sa0")
         elif op in (5, 6):
@@ -165,23 +173,29 @@ def check_shared(words, origin=0, apart=()):
             q.discard("f")                    # it may have been empty, or left half of a register alone
             if w & 1 and "sa" in priv:        # lsb first, bit 0 is an old bit 8
                 q.add("sa0")
+            if w & 1 and "sb" in priv:
+                q.add("sbl")
             q.add("o")                        # the parties shift their own; a monitor doesn't
         elif op == 11:
             q.discard("b")
             q.add("o")
             (q.add if w & 1 and "sa" in priv else q.discard)("sa0")
+            if w & 1 and "sb" in priv:
+                q.add("sbl")
         elif op == 7 and not w >> 9 & 1:
             q |= {"o", "f"} if w >> 7 & 1 else {"o"}      # nb tells the party that pulled if it got anything
         elif op == 9:
             fn, rd, rs = w >> 7 & 7, R[w >> 4 & 7], R[w >> 1 & 7]
             dep = {rs} | (set() if fn == ALU["mov"] else {rd}) | ({"b"} if fn == ALU["crc"] else set())
+            if fn == ALU["cmpb"]:
+                dep = {"sbl" if r == "sb" else r for r in dep}
             dst = "f" if fn in (ALU["cmp"], ALU["cmpb"]) else rd
-            for d in {dst} | ({"sa0"} if dst == "sa" else set()):
+            for d in {dst} | PARTS.get(dst, set()):
                 (q.add if one or dep & priv else q.discard)(d)
         elif op == 10:
             rd = R[w >> 9 & 7]
             if not w >> 8 & 1:
-                q -= {rd} | ({"sa0"} if rd == "sa" else set())
+                q -= {rd} | PARTS.get(rd, set())
         elif op == 3 and not w >> 3 & 3:
             q.add("o")
         return q
@@ -192,15 +206,15 @@ def check_shared(words, origin=0, apart=()):
             return {"f"}
         if op in (9, 10):
             rd = R[(w >> 4 if op == 9 else w >> 9) & 7]
-            return {rd, "sa0"} if rd == "sa" else {rd}
+            return {rd} | PARTS.get(rd, set())
         if op == 0 and w >> 7 & 1:
-            return {"o", "sa", "sa0", "sb", "x", "b", "f"}
+            return {"o", "sa", "sa0", "sb", "sbl", "x", "b", "f"}
         if op == 7:
             return set() if w >> 9 & 1 else {"o", "f"}
         if op == 3:
             return set() if w >> 3 & 3 else {"o"}
         if op in (4, 8, 11):
-            return {"sa", "sb", "sa0", "b"} | (set() if op == 4 else {"o", "f"})
+            return {"sa", "sb", "sa0", "sbl", "b"} | (set() if op == 4 else {"o", "f"})
         return {"c"} if op >= 12 and w >> 10 & 15 == BR["djnz"] else set()
 
     def reach(starts, stop=None):             # untimed walk: (nodes passed, shared steps met)
@@ -312,7 +326,7 @@ def check_shared(words, origin=0, apart=()):
 
     # Unknown at the start: whatever the last program left there. F is cleared. The host gives every
     # party the same offsets, and the same k if the program uses it for more than one party's business.
-    state, extra, bad = {0: set(REG) - {"k"} | {"b", "sa0"}}, {}, {}
+    state, extra, bad = {0: set(REG) - {"k"} | {"b", "sa0", "sbl"}}, {}, {}
     todo = [0] if n else []
     while todo:
         i = todo.pop()
@@ -329,6 +343,8 @@ def check_shared(words, origin=0, apart=()):
             bad[i] = "the bit count in c is private to one party"
         if (op in (8, 11) or op in (4, 5) and words[i] >> 6 & 3) and "t" in priv:
             bad[i] = "samples at a T that is private (from the start, anc or a timeout): an edge must come first"
+        if op == 0 and words[i] >> 7 & 1 and words[i] & 1 and "t" in priv:
+            bad[i] = "a timeout from a T that is private: the parties would not give up together"
         if op == 6 and unkept(i):
             bad[i] = "an offer has to be followed by the edge that F stands for: the first for 0, the second for 1"
         if op >= 12 and private(i, priv):
@@ -394,6 +410,8 @@ def _encode(tok, lines, labels):
             raise ValueError("frame needs pair or flag: something has to mark its end")
         if {"pair", "flag"} <= flags or "quiet" in flags and "pair" not in flags:
             raise ValueError("pair or flag, not both, and quiet only with pair")
+        if "flag" in flags and ("msg" not in flags or "nb" in flags):
+            raise ValueError("a frame between flags needs msg, and no nb: without a byte it would have no end")
         return (p | ln(a[0]) << 8 | 1 << 7 | (dt >> 6 & 1) << 6 | ("msg" in flags) << 5 | ("nrzi" in flags) << 4
                 | ("pair" in flags) << 3 | bool(flags & {"flag", "quiet"}) << 2 | ("nb" in flags) << 1 | ("to" in flags))
     if name == "edge":

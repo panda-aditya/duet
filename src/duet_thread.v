@@ -102,11 +102,15 @@ module duet_thread (
   reg [2:0]  cones;                // ones in a row
   reg [1:0]  ctail;
   // receiving: everyone does, the sender too
-  reg        crun, cidle, cdone;   // in a frame; both lines low, waiting for idle; the frame is over
-  reg [15:0] cph;                  // clocks to the next sample
+  reg        crun, cidle, cdone;   // sampling; both lines low, waiting for idle; the frame is over
+  reg [14:0] cph;                  // clocks to the next sample
   reg        clast, cprev, chunt;  // the line a clock ago, and at the last sample; not yet aligned to bytes
   reg [2:0]  rones, rn;
   reg        cany, cbad, cpush, cpfirst, cwide;
+  // Bits wait here until it is sure that they are data: the last one of a pair's frame may be stretched into
+  // two, and with flags the last six are the beginning of the closing flag.
+  reg [5:0]  chold; reg [2:0] chn;
+  reg        clz, clost;           // both lines low a clock ago; a frame began before we listened for it
 
   assign flags = {ovf, late, fault, muted, ended, f, busy, run};
 
@@ -146,14 +150,16 @@ module duet_thread (
   wire   bpull   = busy && bst && need && talks;
   wire   bpusha  = busy && bst && pusha;
   wire   bpushb  = busy && bst && pushb && !pusha;
+  wire   ctick   = busy && cst && csend && due            // the sender's next bit begins
+                       && !cask;
   wire   cpull   = busy && cst && need && csend;
   // A frame takes its message from the queue once all of it is there. The first byte is the header.
   wire   chead   = busy && cst && csend && cask && due && tx_whole && tx_valid;
-  assign tx_pop  = (ex && is_pull && mine && !lst && tx_valid) || ((bpull || (cpull && cmore)) && !lst && tx_valid)
+  assign tx_pop  = (ex && is_pull && mine && !lst && tx_valid) || ((bpull || (cpull && cmore && !ctick)) && !lst && tx_valid)
                 || (chead && !cflag);
   wire   deliver = (ex && is_push && !muted && (act != role))
                 || (bpusha && !muted && role != 2'd0) || (bpushb && !muted && role != 2'd1)
-                || (busy && cpush && !muted && role != {1'b0, cparty} && !(cquiet && talks));
+                || (busy && cst && cpush && !muted && role != {1'b0, cparty} && !(cquiet && talks));
   assign rx_push = deliver && !rx_full;
   wire        s_b   = busy ? bpushb : act[0];
   wire [15:0] s_sel = s_b ? sb : sa;
@@ -238,21 +244,32 @@ module duet_thread (
   wire        bbit  = lsb ? o[0] : o[15];
 
   // ---- frame unit conditions ------------------------------------------------
-  // >= 0: over d1 clocks after T; on the first look, over 8 bits: a sync that began two bits after T is over
+  // over d1 clocks after T; on the first look, over 8 bits: a sync that began two bits after T is over
   wire [15:0] d_lim  = age + ~(fresh ? {bdt[12:0], 3'd3} : d1);     // what we look at is 3 clocks old
+  wire        cover_ = old || (!d_lim[15] && !(fresh && bdt[15:12] != 4'd0));
   wire [2:0]  clim   = cflag ? 3'd5 : 3'd6;                   // so many ones, then a stuffed 0
-  wire        ctick  = busy && cst && csend && due            // the sender's next bit begins
-                       && !cask;
   // a 0 that is owed to the last bits of the frame goes out before the closing flag
   wire        cstuff = (cones == clim) && (!chdr || (cfin && cn == 5'd8));
   wire        cbit   = cstuff ? 1'b0 : (cn != 5'd0 && !cpre) ? o[0] : 1'b1;
   wire        cnext  = cnrzi ? (clvl ^ !cbit) : cbit;
   wire        ctrans = l1 != clast;                           // an edge: the next sample is half a bit from here
-  wire        csamp  = busy && cst && crun && !cidle && !cdone && !ctrans && (cph == 16'd0);
+  // crun stays set after a closing flag, which may open the next frame too: its first bits wait in chold.
+  wire        clstn  = busy && cst && !cdone;
+  wire        csamp  = crun && !cidle && !ctrans && (cph == 15'd0);
+  wire [14:0] chalf  = {1'b0, bdt[14:1]} - 15'd1;
   wire        rbit   = cnrzi ? (l1 == cprev) : l1;
-  wire        cse0   = cpair && !l1 && !l2;
-  wire [15:0] sa_c   = {rbit, sa[15:1]};
+  wire        cse0   = cpair && !l1 && !l2 && clz;            // for two clocks: one may be the lines' skew
   wire        cflg   = cflag && (rones == 3'd6) && !rbit;     // six ones and a 0: a flag
+  wire        cdata  = csamp && !cse0 && !cflg && (rones < clim) && !chunt;
+  wire        cfull  = chn == (cflag ? 3'd6 : 3'd1);
+  wire        ctake  = clstn && ((cdata && cfull) || (csamp && cse0 && !chunt && chn[0] && rn == 3'd7));
+  wire        cbit_r = cflag ? chold[5] : chold[0];
+  wire [15:0] sa_c   = {cbit_r, sa[15:1]};
+  wire        cwrong = cbad || chunt || !cany || rn != 3'd0;  // not a whole number of bytes
+  wire        cpid   = sb[3:0] == ~sb[7:4];                   // a pair's first byte checks itself
+  // the next frame instruction goes on where the last one stopped
+  wire        ccont  = is_flag && !mine && crun && cflag && !chunt && (ir[9:8] == ln) && (ir[4] == cnrzi);
+  wire        timed  = (op != 4'd0 && op <= 4'd6) || is_burst || (op == 4'd0 && ir[7]);
 
   // An observer that finds the line already there on its first look, after T, came too late to know
   // when the edge was: its T may be wrong.
@@ -264,7 +281,7 @@ module duet_thread (
       phase <= 0; need <= 0; pusha <= 0; pushb <= 0; nd <= 0; ns <= 0; smp <= 0;
       cst <= 0; cmore <= 0; cnrzi <= 0; cpair <= 0; cflag <= 0; cquiet <= 0; cparty <= 0; csend <= 0; cask <= 0; cnb <= 0; cpre <= 0; cwide <= 0; cfirst <= 0; chdr <= 0; cfin <= 0;
       clvl <= 0; cn <= 0; cones <= 0; ctail <= 0; crun <= 0; cidle <= 0; cdone <= 0; cph <= 0; clast <= 0;
-      cprev <= 0; chunt <= 0; rones <= 0; rn <= 0; cany <= 0; cbad <= 0; cpush <= 0; cpfirst <= 0;
+      cprev <= 0; chunt <= 0; rones <= 0; rn <= 0; cany <= 0; cbad <= 0; cpush <= 0; cpfirst <= 0; chold <= 0; chn <= 0; clz <= 0; clost <= 0;
       run <= 0; role <= 0; od <= 0; d1 <= 0; d2 <= 0; d3 <= 0; k <= 0; map <= 16'h3210;
       pc <= 0; t <= 0; o <= 0; sa <= 0; sb <= 0; c <= 0; x <= 0; y <= 0;
       f <= 0; b <= 0; lst <= 0; rs <= 0; ended <= 0; synced <= 0; muted <= 0;
@@ -276,7 +293,7 @@ module duet_thread (
     end else if (f_load) begin
       {o, x[0], lst, role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
       run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0; far <= 1'b0; old <= 1'b0;
-      cst <= 1'b0; csend <= 1'b0;
+      cst <= 1'b0; csend <= 1'b0; crun <= 1'b0; cidle <= 1'b0; clost <= 1'b0; y <= 16'hA001;
 `endif
     end else begin
       // new errors win over a clear in the same cycle
@@ -316,12 +333,13 @@ module duet_thread (
               if (ctail == 2'd3) begin csend <= 1'b0; drv_oe[ln] <= 1'b0; drv_oe[ln2] <= 1'b0; end
               else begin drv_val[ln] <= (ctail == 2'd2); drv_val[ln2] <= 1'b0; drv_oe[ln] <= 1'b1; drv_oe[ln2] <= 1'b1; end
             end
-            if (cfirst && !cpre && tosel != 2'd0 && (old || !d_lim[15])) late <= 1'b1;   // the others have given up on us
+            if (cfirst && !cpre && tosel != 2'd0 && cover_) late <= 1'b1;   // the others have given up on us
           end else if (csend && cask) begin
             if (chead) begin
               cask <= 1'b0;
               if (!cflag) begin o[15:8] <= tx_data[7:0]; lst <= tx_data[8]; rs <= tx_data[9]; end
             end else if (due && cnb) begin cask <= 1'b0; cmore <= 1'b0; end
+            else if (due) tgt <= now;                         // waiting for the host, however long: stay due
           end else if (cpull) begin
             if (lst || !cmore) begin
               need <= 1'b0;
@@ -330,53 +348,19 @@ module duet_thread (
               o <= {8'd0, tx_data[7:0]}; cn <= 5'd8; lst <= tx_data[8]; rs <= tx_data[9]; need <= 1'b0;
             end
           end
-          // ---- receiving ----
-          clast <= l1; cpush <= 1'b0; if (fresh) cwide <= !d_lim[15];
-          if (cpush && deliver && rx_full) ovf <= 1'b1;
-          if (!crun) begin
-            if ((duel || csend) && (cflag || !l1)) begin                 // flags are found at any time, a sync only from idle
-              crun <= 1'b1; cprev <= cflag ? l1 : 1'b1; cph <= {1'b0, bdt[15:1]} - 16'd1;
-              if (fresh && !d_lim[15] && !cflag) late <= 1'b1;
-            end else if (tmo && !csend) begin                 // nobody has sent anything
-              cdone <= 1'b1; crun <= 1'b1; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sb <= 16'd0;
-            end
-          end else if (cidle) begin
-            if (l1) begin cdone <= 1'b1; cidle <= 1'b0; t <= nowl; old <= 1'b0; end
-          end else if (!cdone) begin
-            cph <= ctrans ? {1'b0, bdt[15:1]} - 16'd1 : (cph == 16'd0) ? bdt - 16'd1 : cph - 16'd1;
-            if (ctrans && chunt && !cflag) cprev <= clast;    // we may have joined in the middle of the sync
-          end
-          if (csamp) begin
-            cprev <= l1; b <= rbit;
-            rones <= !rbit ? 3'd0 : (rones == 3'd7) ? 3'd7 : rones + 3'd1;
-            // whatever ends badly leaves F set, and X and SB at 0
-            if (cse0) begin
-              cidle <= 1'b1; f <= cbad || chunt || !cany || rn != 3'd0;
-              if (cbad || chunt || !cany || rn != 3'd0) begin x <= 16'd0; sb <= 16'd0; end
-            end
-            else if (cflg) begin
-              if (cany && !chunt) begin
-                cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= cbad || rn != 3'd6;   // 0 and five ones of the flag came in
-                if (cbad || rn != 3'd6) begin x <= 16'd0; sb <= 16'd0; end
-              end else begin chunt <= 1'b0; cany <= 1'b0; cbad <= 1'b0; rn <= 3'd0; x <= 16'hFFFF; end
-            end else if (rones >= clim) begin                 // here belongs a stuffed 0
-              // Seven ones never come inside a frame: the sender gave up, or it was noise and the line is idle again.
-              if (rbit && (!cflag || rones == 3'd6)) begin
-                if (cflag && (chunt || !cany)) chunt <= 1'b1;
-                else begin cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sb <= 16'd0; end
-              end
-            end else if (chunt) begin
-              if (rbit && !cflag) begin                       // the end of the sync
-                chunt <= 1'b0; rn <= 3'd0; x <= 16'hFFFF; if (cwide && rn < 3'd5) cbad <= 1'b1;
-              end else if (rn != 3'd7) rn <= rn + 3'd1;
-            end else begin
-              sa <= sa_c; rn <= rn + 3'd1;
-              if (cany || cflag) x <= {1'b0, x[15:1]} ^ ((x[0] ^ rbit) ? y : 16'd0);
-              if (rn == 3'd7) begin
-                cpush <= 1'b1; cpfirst <= !cany; cany <= 1'b1;
-                if (!cany) sb <= {sb[7:0], sa_c[15:8]};        // the last two frames' first bytes
-              end
-            end
+          // ---- receiving: the start, and giving up ----
+          cpush <= 1'b0; if (fresh) cwide <= cover_;
+          if (cpush && deliver && rx_full) begin ovf <= 1'b1; cbad <= 1'b1; end      // lost: don't accept the frame
+          if (clstn && !crun) begin
+            // a sender listens from its first bit on
+            if ((csend ? !cfirst : duel) && (cflag || !l1)) begin        // flags are found at any time, a sync only from idle
+              crun <= 1'b1; cprev <= cflag ? l1 : 1'b1; cph <= chalf;
+              chunt <= 1'b1; rones <= 3'd0; rn <= 3'd0; chn <= 3'd0;
+              if (cflag ? clost : (fresh && cover_)) late <= 1'b1;
+              clost <= 1'b0;
+            end else if (!csend && (tmo || !cfirst)) begin
+                cdone <= 1'b1; crun <= 1'b0; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sa <= 16'd0; sb <= 16'd0; b <= 1'b0;
+              end        // nobody has sent anything, or our own frame never showed
           end
           if (cdone && !csend && !cpush) begin busy <= 1'b0; cst <= 1'b0; end
         end else if (bst) begin
@@ -458,11 +442,73 @@ module duet_thread (
         endcase
       end
 
+      // ---------------- frame unit: the sampler, also between two frames that share a flag ----------------
+      clast <= l1; clz <= !l1 && !l2;
+      if (cidle) begin                                        // both low. After 8 bits of it B is set: a USB reset
+        if (l1 && !cpush) begin
+          cidle <= 1'b0; crun <= 1'b0;
+          if (!cany && !b && cfirst) begin chunt <= 1'b1; cbad <= 1'b0; cwide <= 1'b0; end     // no frame at all: go on looking
+          else begin
+            cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= b || cwrong || !cpid;
+            if (b || cwrong || !cpid) begin x <= 16'd0; sa <= 16'd0; sb <= 16'd0; end
+          end
+        end else if (cph == 15'd0) begin
+          cph <= bdt[14:0] - 15'd1;
+          if (rones == 3'd7) b <= 1'b1; else rones <= rones + 3'd1;
+        end else cph <= cph - 15'd1;
+      end else if (crun) begin
+        cph <= ctrans ? chalf : (cph == 15'd0) ? bdt[14:0] - 15'd1 : cph - 15'd1;
+        if (ctrans && chunt && !cflag) cprev <= clast;        // we may have joined in the middle of the sync
+      end
+      if (csamp) begin
+        cprev <= l1; if (clstn) b <= rbit;
+        rones <= !rbit ? 3'd0 : (rones == 3'd7) ? 3'd7 : rones + 3'd1;
+        // whatever ends badly leaves F set, and X, SA and SB at 0
+        if (cse0) begin cidle <= 1'b1; rones <= 3'd0; b <= 1'b0; end
+        else if (cflg) begin
+          chn <= 3'd0; rn <= 3'd0; cbad <= 1'b0; chunt <= 1'b0;
+          if (clstn && !chunt && (cany || rn != 3'd0)) begin  // it closes a frame, and may open another
+            cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= cwrong;
+            if (cwrong) begin x <= 16'd0; sa <= 16'd0; sb <= 16'd0; end
+          end
+        end else if (rones >= clim) begin                     // here belongs a stuffed 0
+          // Seven ones never come inside a frame: the sender gave up, or it was noise and the line is idle again.
+          if (rbit && (!cflag || rones == 3'd6)) begin
+            if (!clstn) crun <= 1'b0;
+            else if (cflag && (chunt || (!cany && rn == 3'd0))) begin chunt <= 1'b1; chn <= 3'd0; end
+            else if (cpair && l1 && !cany && cfirst) begin crun <= 1'b0; cbad <= 1'b0; cwide <= 1'b0; end
+            else begin
+                cdone <= 1'b1; crun <= 1'b0; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sa <= 16'd0; sb <= 16'd0;
+              end
+          end
+        end else if (chunt) begin
+          if (rbit && !cflag) begin                           // the end of the sync
+            chunt <= 1'b0; rn <= 3'd0; if (cwide && rn < 3'd5) cbad <= 1'b1;
+          end else if (rn != 3'd7) rn <= rn + 3'd1;
+        end else begin
+          chold <= {chold[4:0], rbit}; if (!cfull) chn <= chn + 3'd1;
+          if (!clstn && cfull) begin crun <= 1'b0; clost <= 1'b1; end      // the program is not back in time
+        end
+      end
+      if (ctake) begin
+        sa <= sa_c; rn <= rn + 3'd1;
+        if (cany || cflag) x <= {1'b0, x[15:1]} ^ ((x[0] ^ cbit_r) ? y : 16'd0);
+        if (rn == 3'd7) begin
+          cpush <= 1'b1; cpfirst <= !cany; cany <= 1'b1;
+          if (!cany) sb <= {sb[7:0], sa_c[15:8]};             // the last two frames' first bytes
+        end
+      end
+      // only idle ones since we looked for a flag, and none has begun
+      if (clstn && crun && cflag && chunt && !csend && tmo && rones == 3'd7 && l1 == cprev) begin
+                cdone <= 1'b1; crun <= 1'b0; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sa <= 16'd0; sb <= 16'd0; b <= 1'b0;
+              end
+
       // ---------------- instruction slot ----------------
       if (ex) begin
         pc <= pc + 10'd1;
         // fields shared by all timed instructions
-        ln <= ir[9:8]; v <= ir[5]; tosel <= 2'd0; tgt <= t_next; hard <= (ir[7:6] != 0);
+        if (timed) begin ln <= ir[9:8]; if (!(op == 4'd0 && ccont)) crun <= 1'b0; end
+        v <= ir[5]; tosel <= 2'd0; tgt <= t_next; hard <= (ir[7:6] != 0);
         rel <= 1'b0; wired <= 1'b0; chk <= 1'b0; lsb <= ir[5]; strm <= ir[10];
         case (op)
           4'd0: case (ir[7:4])
@@ -479,8 +525,9 @@ module duet_thread (
               if (mine) o[7:0] <= is_flag ? 8'h7E : 8'h80;       // the flag, or the sync
               csend <= mine; cpre <= 1'b1; cfirst <= 1'b1; cwide <= 1'b0; chdr <= is_flag; cfin <= 1'b0; cn <= is_flag ? 5'd8 : 5'd16; cones <= 3'd0; ctail <= 2'd0;
               clvl <= !is_flag || lnow; need <= 1'b0;
-              crun <= 1'b0; cidle <= 1'b0; cdone <= 1'b0; clast <= 1'b1; chunt <= 1'b1; rones <= 3'd0; rn <= 3'd0;
-              cany <= 1'b0; cbad <= 1'b0; cpush <= 1'b0;
+              cidle <= 1'b0; cdone <= 1'b0; cany <= 1'b0; cbad <= 1'b0; cpush <= 1'b0; x <= 16'hFFFF;
+              if (mine || !is_flag) clost <= 1'b0;
+              if (ir[0] && old) late <= 1'b1;                  // a timeout from a T that has moved
             end
             default: ;
           endcase
@@ -565,7 +612,7 @@ module duet_thread (
       if (cfg_we) case (cfg_addr)
         3'd0: begin
           run <= cfg_wd[0]; role <= cfg_wd[2:1]; od <= cfg_wd[7:4];
-          busy <= 0; bst <= 0; cst <= 0; csend <= 0; drv_oe <= 0; t <= now; far <= 0; old <= 0;
+          busy <= 0; bst <= 0; cst <= 0; csend <= 0; crun <= 0; cidle <= 0; clost <= 0; drv_oe <= 0; t <= now; far <= 0; old <= 0;
           f <= 0; lst <= 0; rs <= 0; ended <= 0; synced <= 0; muted <= 0;
         end
         3'd1: pc  <= cfg_wd[9:0];
@@ -585,7 +632,7 @@ module duet_thread (
       f, b, lst, rs, ended, synced, muted, fault, late, ovf, far, old,
       busy, fresh, armed, kind, tgt, ln, ln2, tosel, v, v2, tog, rel, wired, hard, chk, lsb, strm,
       cst, cmore, cnrzi, cpair, cflag, cquiet, cparty, csend, cask, cnb, cpre, cwide, cfirst, chdr, cfin, clvl, cn, cones, ctail, crun, cidle, cdone, cph,
-      clast, cprev, chunt, rones, rn, cany, cbad, cpush, cpfirst,
+      clast, cprev, chunt, rones, rn, cany, cbad, cpush, cpfirst, chold, chn, clz, clost,
       bst, bstm, bcpha, blead, bclk, bs, bda, bdb, bdt, phase, need, pusha, pushb, nd, ns, smp,
       drv_oe, drv_val};
   assign f_key = {b, lst, x[0], o, c, d3, d2, d1, map, sb, sa, t, synced, muted, ended, f, late, busy, run, role, od[0], 1'b0, bst};

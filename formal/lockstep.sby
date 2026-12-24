@@ -48,14 +48,14 @@ if 'yices' not in tags and 'abc' not in tags: output('smtbmc bitwuzla')
 --pycode-end--
 
 [script]
-edge: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=1 -DOP=1 -DDONE_BY=33 duet_thread.v lockstep.sv
-set: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=1 -DOP=2 -DDONE_BY=33 duet_thread.v lockstep.sv
-put: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=1 -DOP=3 -DDONE_BY=33 duet_thread.v lockstep.sv
-get: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=1 -DOP=4 -DDONE_BY=33 duet_thread.v lockstep.sv
-chk: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=1 -DOP=5 -DDONE_BY=33 duet_thread.v lockstep.sv
-offer: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=2 -DOP=0 -DDONE_BY=57 duet_thread.v lockstep.sv
+edge: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=1 -DOP=1 -DDONE_BY=33 duet_thread.v lockstep.sv
+set: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=1 -DOP=2 -DDONE_BY=33 duet_thread.v lockstep.sv
+put: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=1 -DOP=3 -DDONE_BY=33 duet_thread.v lockstep.sv
+get: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=1 -DOP=4 -DDONE_BY=33 duet_thread.v lockstep.sv
+chk: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=1 -DOP=5 -DDONE_BY=33 duet_thread.v lockstep.sv
+offer: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=2 -DOP=0 -DDONE_BY=57 duet_thread.v lockstep.sv
 half2: verilog_defines -DHALF=2
-burst: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 -DSTEP=3 -DOP=0 -DDONE_BY=71 duet_thread.v lockstep.sv
+burst: read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 -DSTEP=3 -DOP=0 -DDONE_BY=71 duet_thread.v lockstep.sv
 prep -top lockstep
 
 [files]

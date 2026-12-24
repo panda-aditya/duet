@@ -94,6 +94,8 @@ module lockstep #(parameter MAXD = 6) (
   end
 
   wire [1:0] who = ir1[11:10];
+  // step 4's message: with a pair the first byte is a PID, which carries its own complement
+  wire [15:0] msg = {i_o[15:8], ir1[3] ? ~i_o[3:0] : i_o[7:4], i_o[3:0]};
   wire [1:0] ln  = ir1[9:8];
   wire who_a = who == 2'd0, who_b = who == 2'd1;
   // The instruction that acts on the pins, the time it asks for, and when the edge is made
@@ -117,13 +119,20 @@ module lockstep #(parameter MAXD = 6) (
       end
     end
     assign idle[g] = !busy[g] && cnt == LAST;
+    // what its host gets: both bytes from the other party, the first one marked, and nothing of its own
+    wire put_; wire [9:0] got_; reg [1:0] n_ = 2'd0; reg wrong_ = 1'b0;
+    always @(posedge clk) if (load) begin n_ <= 2'd0; wrong_ <= 1'b0; end else if (put_) begin
+      n_ <= n_ + {1'b0, n_ != 2'd3};
+      if (n_[1] || got_ != {n_ == 2'd0, who[0], n_[0] ? msg[15:8] : msg[7:0]}) wrong_ <= 1'b1;
+    end
+    wire handed = !wrong_ && n_ == (who == g ? 2'd0 : 2'd2);
     wire pop; reg [1:0] sent = 2'd0;                                       // the queue of step 4
     always @(posedge clk) if (load) sent <= 2'd0; else if (pop) sent <= sent + 2'd1;
     duet_thread u (.clk(clk), .rst_n(1'b1), .now(now), .nowl(nowl), .lines(s2),
         .x_en(en[g]), .ir(cnt == 0 ? ir1 : ir2), .pc(), .running(), .rd_val(), .rs_val(), .bit_o(),
         .alu_y(16'd0), .alu_f(1'b0), .cfg_we(1'b0), .cfg_addr(3'd0), .cfg_wd(16'd0), .cfg_rd(),
-        .clr_flags(1'b0), .tx_lost(1'b0), .tx_valid(`STEP == 4 && !sent[1]), .tx_data({1'b0, sent[0], sent[0] ? i_o[8 +: 8] : i_o[0 +: 8]}),
-        .tx_pop(pop), .tx_whole(!sent[1]), .rx_full(1'b0), .rx_push(), .rx_data(),
+        .clr_flags(1'b0), .tx_lost(1'b0), .tx_valid(`STEP == 4 && !sent[1]), .tx_data({1'b0, sent[0], sent[0] ? msg[15:8] : msg[7:0]}),
+        .tx_pop(pop), .tx_whole(!sent[1]), .rx_full(1'b0), .rx_push(put_), .rx_data(got_),
         .drv_oe(oe), .drv_val(val), .map(), .flags(), .f_state(), .f_key(key), .f_load(load),
         .f_init({i_o[16*g +: 16], i_x[g], i_lst[g], ROLE, i_od[4*g +: 4], d1, d2, d3, 16'h3210, t0, i_sa, i_sb, i_c, i_f, i_end[g],
                  g == 2 ? 8'd0 : i_pin[8*g +: 8]}));
@@ -252,9 +261,17 @@ module lockstep #(parameter MAXD = 6) (
   // step 4: when the pair went from both low to idle, and what arrived
   reg [15:0] rose = 16'd0; reg [3:0] pads_q = 4'hF;
   always @(posedge clk) begin pads_q <= pads; if (pads[ln] && !pads_q[ln] && !pads_q[ln ^ 2'd1]) rose <= now - 16'd1; end
-  wire [15:0] msg = i_o[15:0];
-  wire framed = `STEP != 4 || (p[0].u.x == p[1].u.x && p[0].u.x == p[2].u.x && p[0].k_sb == {i_sb[7:0], msg[7:0]} && !p[0].k_f
-                && (ir1[2] || (p[0].k_sa == msg && p[0].k_t == rose)));
+  // the CRC, bit by bit most significant bit first and then turned round
+  function [15:0] crc(input [15:0] m, input two);
+    integer i; reg [15:0] r;
+    begin
+      r = 16'hFFFF;
+      for (i = two ? 0 : 8; i < 16; i = i + 1) r = {r[14:0], 1'b0} ^ ((r[15] ^ m[i]) ? 16'h8005 : 16'd0);
+      for (i = 0; i < 16; i = i + 1) crc[i] = r[15 - i];
+    end
+  endfunction
+  wire framed = `STEP != 4 || (p[0].u.x == crc(msg, ir1[2]) && p[0].u.x == p[1].u.x && p[0].u.x == p[2].u.x && p[0].k_sb == {i_sb[7:0], msg[7:0]}
+                && !p[0].k_f && p[0].k_sa == msg && (ir1[2] || p[0].k_t == rose) && p[0].handed && p[1].handed && p[2].handed);
   assign was_late = late != 3'd0;
   assign bad = cyc == `DONE_BY && (!all || drove || strayed || !fair || (tardy == 3'd0 && !(same_t && same_sa && same_sb && same_f && as_asked && framed)));
 `else

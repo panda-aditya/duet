@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=64 PASS=64; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=87 PASS=87; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -65,14 +65,14 @@ could part unnoticed.
 | Each program agrees with independent Python devices, on the side of A and on the side of B | same |
 | SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
 | CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
-| **USB at low speed (1.5 Mbit/s) and full speed (12 Mbit/s)**, one image as host, device and analyser: enumeration by an outside host and of an outside device, NAK, bad CRCs, timeouts, a bus reset, noise and cut packets. As a device it answers 2 bits after a packet at low speed and 5.4 to 6.2 at full speed; hosts wait 16 | tests `usb_*` |
+| **USB at low speed (1.5 Mbit/s) and full speed (12 Mbit/s)**, one image as host, device and analyser: enumeration by an outside host and of an outside device, NAK, bad CRCs, timeouts, a bus reset, noise and cut packets. As a device it answers 2 bits after a packet at low speed and 5.2 to 6.0 at full speed, of 6.5 allowed | tests `usb_*` |
 | Full speed from a far end 0.25% off speed, low speed 1.5% off | tests `usb_listen_*` |
 | HDLC frames with NRZI, 2% off speed, aborts at seven places | tests `hdlc_*` |
 | An understudy takes over from a target or a controller that dies, at 22 and 47 different moments; without it, the next message is lost after 7 of 22 deaths in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
 | **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
 | **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F. Exactly the parties that come too late are `LATE`, every party drives what it should on every clock, and T, F and the sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
 | The same for all of those, and for offers and bursts of 1-3 bits (for a burst's data only that the parties agree), by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
-| The checks notice bugs: 23 of 23 planted ones give a counterexample | `formal/mutants.sh` |
+| The checks notice bugs: 32 of 32 planted ones give a counterexample | `formal/mutants.sh` |
 | The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
 
 CI runs the tests on every push. `gh workflow run formal` runs the proofs, about half an hour.
@@ -92,7 +92,7 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 
 ## Layout
 
-60 MHz closes in every corner, on GitHub run 51543242748 (branch `exp/rcgrt`: this design with this src/config.json).
+**This is the design before the frame unit**, tag `safe-60mhz`: the fallback. 60 MHz closes in every corner, on GitHub run 51543242748 (branch `exp/rcgrt`).
 
 | | |
 |---|---|
@@ -102,8 +102,7 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 | Slowest edge | 1.80 ns; the library allows 2.5. 96 pins in the slow corner miss our own 1 ns target |
 | Pin to pin, with 10 ns for pads and multiplexer | typical 13.4 ns, slow 15.4 ns, up to 18 ns with a heavy load, of a 16.6 ns clock |
 
-The same design at 50 MHz (`exp/rc50`, run 51543234810) also closes, by 1.5 ns, and passes Tiny Tapeout's precheck. Precheck of the
-60 MHz one and the gate-level tests of both had not finished when this was written. `viewer` fails while the repo is private.
+It passes Tiny Tapeout's precheck, and so did the same design at 50 MHz (`exp/rc50`, run 51543234810, 1.5 ns to spare). `viewer` fails while the repo is private.
 
 What it took, in order: density 40% and synthesis for area (routing), the measured wire capacitance (13 ns), and repair after
 global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on setup.
@@ -134,6 +133,12 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
   In the programs: CAN could start early, or inside another node's frame; the SWD target was only good for 350 kHz.
   All fixed but the rest of limits 3 and 4. `spi_fast_short_deselect` passes on the old hardware as well: nothing shows the
   bug it was written for, a burst whose end was missed while it handed over a byte.
+- **Third audit, same day**, of the frame unit alone, before any layout with it: about 25 points, nearly all right. The receiver was reworked.
+  Bits now wait until it is sure that they are data, so a last bit that hubs have stretched is dropped, and a scrap between flags never becomes a byte.
+  It listens on after a closing flag, so frames may share one. It tells a bus reset from noise, checks the PID, and every frame ends or times out. Also fixed:
+  a stop in mid-byte left a byte behind; a byte that came just as the queue ran dry was lost; a sender could take earlier noise for its own frame, and
+  waited up to 32768 clocks too long for a late message; data that found no room was acknowledged; the assembler missed three ways to part.
+  Stopping a running thread now empties its transmit queue. Tests: `frame_*`, `usb_*`, `hdlc_*`; all but a few of the points have one.
 - **Wire capacitance.** The technology LEF gives half of what extraction finds, so the first netlist that routed was
   far too weak (13 ns short in the slow corner). src/config.json now sets the measured value.
 
@@ -141,7 +146,9 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 
 1. SPI at 10 MHz is the ceiling at 60 MHz. No Ethernet: 10BASE-T is Manchester at 20 Mbaud, 3 clocks per half bit.
    USB at full speed: data packets of up to 8 bytes (docs/info.md), and a monitor's queue overflows if the traffic doesn't pause. The
-   microcontroller keeps the data toggles and descriptors. Not tested: hubs (PRE), isochronous packets, real cables.
+   microcontroller keeps the data toggles and descriptors, queues one IN packet at a time and again if no ACK came, and as a host sends the
+   frame starts or keep-alives. The program checks a token's PID and last two bytes, not its length: a token with an extra byte before them passes.
+   No PRE, so no low-speed device behind a full-speed hub. Not tested: isochronous packets, real cables.
 2. Lockstep is proved per step and within bounds (offsets up to 6 clocks, start times within 8). That a whole program stays
    in step is an argument from there, on paper, resting on the assembler's checks. Timeouts, `stream` and queues are only
    tested. (audit)

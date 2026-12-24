@@ -136,13 +136,13 @@ module duet_core (
 `ifdef FORMAL
         .f_state(ftx),
 `endif
-        .clk(clk), .rst_n(rst_n), .push(tx_we && sel), .d(wd[9:0]),
+        .clk(clk), .rst_n(rst_n), .clr(cfg_we && sel && cfg_addr == 3'd0 && !wd[0] && running[i]), .push(tx_we && sel), .d(wd[9:0]),
         .pop(txpop), .q(txq), .valid(txv), .full(txf_full), .level(txn), .whole(txw));
     duet_fifo #(.W(10), .AW(4)) rxf (
 `ifdef FORMAL
         .f_state(frx),
 `endif
-        .clk(clk), .rst_n(rst_n), .push(rxpush), .d(rxd),
+        .clk(clk), .rst_n(rst_n), .clr(1'b0), .push(rxpush), .d(rxd),
         .pop(rx_pop && sel), .q(rxq), .valid(rxv), .full(rxfull), .level(rxn), .whole());
     assign rx_rds[i*16 +: 16] = {rxv, 5'd0, rxv ? rxq : 10'd0};
     assign st_rds[i*16 +: 16] = {txn[4] ? 4'd15 : txn[3:0], rxn[4] ? 4'd15 : rxn[3:0], fl};   // 16 reads as 15
@@ -178,6 +178,7 @@ endmodule
 // chained to (bit 9).
 module duet_fifo #(parameter W = 10, parameter AW = 4) (
     input  wire clk, input wire rst_n,
+    input  wire clr,                               // empties it
     input  wire push, input wire [W-1:0] d,
     input  wire pop, output wire [W-1:0] q, output wire valid, output wire full,
 `ifdef FORMAL
@@ -204,7 +205,7 @@ module duet_fifo #(parameter W = 10, parameter AW = 4) (
   wire do_pop = pop && valid, do_push = push && (!full || do_pop);
   always @(posedge clk) if (do_push) m[wp] <= d;
   always @(posedge clk)
-    if (!rst_n) begin wp <= 0; rp <= 0; level <= 0; ends <= 0; end
+    if (!rst_n || clr) begin wp <= 0; rp <= 0; level <= 0; ends <= 0; end
     else begin
       if (do_push) wp <= wp + 1'b1;
       if (do_pop)  rp <= rp + 1'b1;

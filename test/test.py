@@ -1305,6 +1305,25 @@ async def usb_listen_full_speed(dut):
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_jitter_and_stretched_ends(dut):
+    """Full speed with every edge up to a clock early or late, and a last bit that hubs have stretched by up to one more."""
+    rnd = random.Random(8)
+    b = await bench(dut); await b.load("usb_line"); dut.pull_down.value = 2
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0, 1], (1, 5, 1))
+    for stretch in (0, 0.4, 0.8, 1):
+        far = UsbWire(0, 1, 5 * rnd.choice((0.9975, 1.0025)), jitter=lambda: rnd.choice((-1, 0, 0, 1)), stretch=stretch)
+        b.devices[:] = [far]
+        for _ in range(12):
+            await b.clocks(rnd.randrange(60, 80))
+            p = [0xC3] + [rnd.choice((0, 255, 0x7E, 0xFC, 0x3F, rnd.randrange(256))) for _ in range(rnd.randrange(8))]
+            far.send(p); await b.clocks(550)
+            for t in (1, 2):
+                got = []; await drain(b, t, got); await drain(b, t, got)
+                assert frames(got) == [p], (stretch, t, p, got)
+    for t in (1, 2): await b.clean(t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
 async def usb_noise_and_cut_packets(dut):
     """A spike, a packet that stops without an end, and a line stuck low: the next good packet still gets through."""
     b = await bench(dut); await b.load("usb_line"); dut.pull_down.value = 2; got = {1: [], 2: []}
@@ -1361,6 +1380,98 @@ async def hdlc_slow(dut): await hdlc(dut, 100, 1.02, 6)
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def hdlc_fast(dut): await hdlc(dut, 24, 0.98, 7)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_shared_flags(dut):
+    """Frames back to back, with one flag between them, or two, or five."""
+    b = await bench(dut); await b.load("hdlc"); rnd = random.Random(9)
+    for bit, flags in ((40, 1), (6, 1), (24, 2), (12, 5)):
+        for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0], (1, bit, 1))
+        sent = [[rnd.randrange(256) for _ in range(2)] for _ in range(3)]
+        node = HdlcNode(0, bit, sent, b.n + 100, flags=flags); b.devices[:] = [node]; await b.clocks(100 + bit * (len(node.wave) + 5))
+        for t in (1, 2):
+            got = []; await drain(b, t, got); await drain(b, t, got)
+            assert frames(got) == [f + crc_lsb(f, 0x8408) for f in sent], (bit, flags, t, got); await b.clean(t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_scraps(dut):
+    """Between flags, less than a byte, or a byte and a bit: never a byte that nobody sent, and the next frame arrives."""
+    b = await bench(dut); await b.load("hdlc"); bit = 12; good = [1, 2, 3]
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0], (1, bit, 1))
+    for scrap, bytes_ in (([0], []), ([0, 0], []), ([1, 0, 1, 0, 1, 0, 1], []), ([1, 0, 0, 0, 0, 0, 0, 0, 1], [1])):
+        node = HdlcNode(0, bit, [good], b.n + 100, raw=[scrap]); b.devices[:] = [node]; await b.clocks(100 + bit * (len(node.wave) + 5))
+        for t in (1, 2):
+            got = []; await drain(b, t, got); await drain(b, t, got)
+            assert frames(got) == ([bytes_] if bytes_ else []) + [good + crc_lsb(good, 0x8408)], (scrap, t, got)
+            assert (await b.read(STATUS, 1, t))[0] & (FAULT | LATE | OVF) == FAULT; await b.write(STATUS, [0], t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_listener_misses_a_frame(dut):
+    """A program that is busy while a frame follows a shared flag has missed it, and is told so."""
+    b = await bench(dut); bit = 12
+    for pause, late in ((8, False), (60, True)):
+        await b.asm(f"frame.A d +d2 nrzi flag msg\n ldi c {pause}\n w: djnz w\n frame.A d +d2 nrzi flag msg\n halt")
+        b.devices[:] = []; await b.run(1, B, [2, 0], (1, bit, 1)); await b.write(STATUS, [0], 1)
+        node = HdlcNode(0, bit, [[1, 2], [3, 4], [5, 6]], b.n + 100, flags=1); b.devices[:] = [node]
+        await b.clocks(100 + bit * (len(node.wave) + 5)); got = []; await drain(b, 1, got); await drain(b, 1, got)
+        s = (await b.read(STATUS, 1, 1))[0]
+        assert bool(s & LATE) == late and [f[0] for f in frames(got)] == ([1, 5] if late else [1, 3]), (pause, hex(s), got)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_gives_up(dut):
+    """A timeout on an idle line, with noise, and with both kinds of framing; never one while a frame is under way."""
+    b = await bench(dut); dut.pull_down.value = 0
+
+    class Spike:
+        def __init__(self, at): self.at = at
+        def step(self, n, pads, drive):
+            if self.at <= n < self.at + 3: drive(1, 0)
+    for kind in ("pair", "flag msg"):
+        for spike in (None, 20, 130):
+            await b.asm(f"frame.A d +d2 nrzi {kind} to\n bnf x\n fault\nx: halt")
+            b.devices[:] = [Spike(b.n + 700 + spike)] if spike else []       # `run` takes about 700 clocks
+            await b.run(1, B, [2, 1, 3, 4], (300, 20, 1)); await b.clocks(900); s = (await b.read(STATUS, 1, 1))[0]
+            assert s & (RUN | FAULT) == FAULT, (kind, spike, hex(s)); await b.write(STATUS, [0], 1)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_waits_long_for_its_message(dut):
+    """The sender may wait for the host past the point where the clock wraps, and past a bus reset, and then sends at once."""
+    b = await bench(dut); await b.load("usb_line"); dut.pull_down.value = 2
+    far = UsbWire(0, 1, 5); b.devices.append(far); await b.run(0, A, [0, 1], (1, 5, 1))
+    for wait in (100, 33000, 40000):
+        await b.clocks(200); b.devices.append(Low(0, 1, b.n + 60)); await b.clocks(wait)
+        n = len(far.starts); at = b.n + 128 * 3; await b.write(TX, message([0x4B, 7]), 0); await b.clocks(300)
+        assert far.packets[-1] == [0x4B, 7] and far.starts[-1] < at + 60, (wait, far.starts, at)
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_stopped_by_the_host(dut):
+    """Stopped at any clock of a byte, a thread starts afresh: nothing of the old frame reaches the queue."""
+    b = await bench(dut); await b.load("usb_line"); await b.asm("edge.A d 0\n halt", 512); dut.pull_down.value = 2
+    far = UsbWire(0, 1, 5); b.devices.append(far)
+    for off in range(44):
+        await b.run(1, B, [0, 1], (1, 5, 1)); far.send([0x4B] + [0x55] * 20); await b.clocks(150 + off)
+        await b.write(CFG, [0], 1, CTRL); await b.clocks(1200)
+        for _ in range(3): await drain(b, 1, [])
+        await b.run(1, B, [2, 3], (1, 5, 1), pc=512); await b.clocks(60)
+        assert not (await b.read(STATUS, 1, 1))[0] >> 8 & 15, off
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_with_long_bits(dut):
+    """A listener that is there in time is not LATE, however long a bit is."""
+    b = await bench(dut); await b.asm("frame.A d +d2 nrzi pair\n halt"); dut.pull_down.value = 0
+    for bit in (4100, 6250):
+        await b.run(1, B, [2, 1, 3, 4], (1, bit, 1)); await b.write(STATUS, [0], 1); await b.clocks(2 * bit)
+        b.devices[:] = [Low(1, 1, b.n + bit // 2)]; await b.clocks(100)
+        assert not (await b.read(STATUS, 1, 1))[0] & LATE, bit; b.devices[:] = []
+        await b.write(CFG, [0], 1, CTRL)
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
@@ -1427,22 +1538,34 @@ async def usb_enumerate(dut, bit):
     b = await bench(dut); await b.load("usb"); dut.pull_down.value = 2
     host = UsbWire(0, 1, bit); b.devices.append(host)
     for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0, 1], (16 * bit, bit, 1), k=usb_key(0))
-    desc = UsbDevice.DESCRIPTOR; seen = {1: [], 2: []}; mcu = {"addr": 0}; quick = []
+    desc = UsbDevice.DESCRIPTOR; seen = {1: [], 2: []}; mcu = {"addr": 0, "resets": 0, "again": 0}; quick = []
 
     async def device():                                           # the microcontroller behind the chip
-        done, answers, fresh = 0, [], None
-        while True:
+        done, answers, fresh, out, gone = 0, [], None, None, 0
+
+        async def say(body, pid_):                                # one packet at a time, kept until it is acknowledged
+            nonlocal out, gone
+            out, gone = message(usb_data(pid_, body)), 0; await b.write(TX, out, 1)
+        while not mcu.get("off"):
+            s = (await b.read(STATUS, 1, 1))[0]
+            if s & FAULT:                                         # a bus reset
+                await b.run(1, B, [0, 1], (16 * bit, bit, 1), k=usb_key(0)); await b.write(STATUS, [0], 1); await b.write(STATUS, [0], 2)
+                mcu["addr"] = 0; mcu["resets"] += 1; answers, fresh, out = [], None, None
             await drain(b, 1, seen[1]); await drain(b, 2, seen[2])
-            for p in frames(seen[1])[done:]:
+            if out and not s >> 12:                               # it went out; no ACK within a packet's time: once more
+                gone = gone or b.n
+                if b.n > gone + 200 * bit and [ACK] not in frames(seen[1])[done:]: mcu["again"] += 1; gone = 0; await b.write(TX, out, 1)
+            for at, p in enumerate(frames(seen[1])[done:], done):
                 if p[-1] not in (ACK, SETUP): continue                          # not (yet) accepted
-                done = len(frames(seen[1]))
+                done = at + 1
                 if p[-1] == SETUP and p[0] == DATA0 and len(p) == 12:
                     s = p[1:9]
                     if s[1] == 6: d = desc[: s[6]]; answers = [d[i:i + 8] for i in range(0, len(d), 8)]
                     else: answers, fresh = [[]], s[2]
-                    pid = DATA1; await b.write(TX, message(usb_data(pid, answers.pop(0))), 1)
+                    pid = DATA1; await say(answers.pop(0), pid)
                 elif p == [ACK]:
-                    if answers: pid ^= DATA0 ^ DATA1; await b.write(TX, message(usb_data(pid, answers.pop(0))), 1)
+                    out = None
+                    if answers: pid ^= DATA0 ^ DATA1; await say(answers.pop(0), pid)
                     elif fresh is not None: await b.write(CFG, [usb_key(fresh)], 1, K); mcu["addr"], fresh = fresh, None
 
     async def reply():
@@ -1458,7 +1581,7 @@ async def usb_enumerate(dut, bit):
             while len(host.packets) == n: await b.clocks(2)
             if p is not packets[-1]: await b.clocks(3 * bit)
 
-    async def transfer(addr, setup, n):
+    async def transfer(addr, setup, n, lose=0):
         await put(usb_token(SETUP, addr, 0), usb_data(DATA0, setup)); assert await reply() == [ACK]
         got, pid = [], DATA1
         while True:
@@ -1466,12 +1589,16 @@ async def usb_enumerate(dut, bit):
                 await b.clocks(100 + 4 * bit); await put(usb_token(IN, addr, 0)); r = await reply()
                 if r != [NAK]: break
             assert r[0] == pid and r[-2:] == crc_lsb(r[1:-2], 0xA001), r
+            if lose: lose -= 1; await b.clocks(3 * bit); await put([0xD0]); continue       # a garbled ACK: the same packet has to come again
             await b.clocks(3 * bit); await put([ACK]); got += r[1:-2]; pid ^= DATA0 ^ DATA1
             if len(r) < 11 or len(got) >= n: return got
 
     task = cocotb.start_soon(device())
-    await b.clocks(100); held = b.n
-    dut.pull_down.value = 2; b.devices.append(Low(0, 1, held + 40 * bit)); await b.clocks(45 * bit)
+    async def reset():
+        n = mcu["resets"]; b.devices.append(Low(0, 1, b.n + 30 * bit)); await b.clocks(45 * bit)
+        while mcu["resets"] == n: await b.clocks(100)
+        await b.clocks(3000)
+    await b.clocks(100); await reset()
     assert await transfer(0, [0x80, 6, 0, 1, 0, 0, 8, 0], 8) == desc[:8]
     assert await transfer(0, [0, 5, 23, 0, 0, 0, 0, 0], 0) == []
     while mcu["addr"] != 23: await b.clocks(100)
@@ -1482,10 +1609,15 @@ async def usb_enumerate(dut, bit):
     s = usb_data(DATA0, [0x80, 6, 0, 1, 0, 0, 18, 0]); s[3] ^= 1
     await put(usb_token(SETUP, 23, 0), s); assert await reply() is None          # data with a bad CRC16
     await b.clocks(5000)                                         # the microcontroller has to read that too
-    assert await transfer(23, [0x80, 6, 0, 1, 0, 0, 18, 0], 18) == desc
-    await b.clocks(3000); task.cancel()
+    odd = usb_data(DATA0, []); odd[0] = 0                         # a data packet whose PID doesn't check
+    await put(usb_token(OUT, 23, 0), odd); assert await reply() is None
+    assert await transfer(23, [0x80, 6, 0, 1, 0, 0, 18, 0], 18, lose=2) == desc and mcu["again"] == 2
+    await put(usb_token(SETUP, 23, 0), usb_data(DATA0, [0x80, 6, 0, 1, 0, 0, 18, 0])); assert await reply() == [ACK]
+    await b.clocks(8000); await reset()                           # with an answer waiting that nobody will want
+    assert await transfer(0, [0x80, 6, 0, 1, 0, 0, 8, 0], 8) == desc[:8] and mcu["resets"] == 2
+    await b.clocks(4000); mcu["off"] = True; await task
     dut._log.info(f"answers after {min(quick):.2f} to {max(quick):.2f} bits")
-    assert 2 <= min(quick) + 1 / bit and max(quick) <= 7.5        # the model sees its own edges a clock late
+    assert 2 <= min(quick) + 1 / bit and max(quick) <= 6.5        # 7.1.18.1; the model sees its own edges a clock late
     assert host.errors in ([], ["sync"]), host.errors
     return b, host, seen
 
@@ -1509,6 +1641,26 @@ async def usb_device_low_speed(dut):
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def usb_device_full_speed(dut):
     b, host, seen = await usb_enumerate(dut, 5)
+    await b.clean(1)                                              # the monitor may have lost words: they come too fast
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_data_without_room(dut):
+    """Data that does not fit in the receive queue is not acknowledged. Sent again after the host has read, it is."""
+    b = await bench(dut); await b.load("usb"); dut.pull_down.value = 2; bit = 5
+    host = UsbWire(0, 1, bit); b.devices.append(host); await b.run(1, B, [0, 1], (16 * bit, bit, 1), k=usb_key(5, 2))
+    first, second = usb_data(DATA0, list(range(8))), usb_data(DATA1, list(range(8, 16))); await b.clocks(100)
+    for data, ok in ((first, True), (second, False), (second, True)):
+        for p in (usb_token(OUT, 5, 2), data):
+            n = len(host.packets); host.send(p)
+            while len(host.packets) == n: await b.clocks(2)
+            await b.clocks(3 * bit if p is not data else 40 * bit)
+        assert (host.packets[-1] == [ACK]) == ok, (data, host.packets)
+        if data is second:
+            got = []
+            for _ in range(3): await drain(b, 1, got)
+            assert frames(got)[-1 if ok else 0] == (second if ok else first) + [OUT], got
+            assert bool((await b.read(STATUS, 1, 1))[0] & OVF) != ok; await b.write(STATUS, [0], 1)
 
 
 async def usb_host(dut, bit, naks):

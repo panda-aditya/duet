@@ -115,9 +115,18 @@ class Shared(unittest.TestCase):
         self.ok("frame.A d +d2 pair nrzi msg\nw: chk d 1 +d1\nbf w\nset.A d 1\njmp w")       # everyone knows how the frame ended
         self.ok("s: frame.A d +d2 pair msg\nldi o 1\nmov x sb\nset.A d 1\njmp s")
         for bad in ("frame d +d2 pair", "frame.A d pair", "frame.A d +d1 pair", "frame.A d +d2", "frame.A d +d2 pair flag",
-                    "frame.A d +d2 flag msg quiet"):
+                    "frame.A d +d2 flag msg quiet", "frame.A d +d2 flag", "frame.A d +d2 flag msg nb"):
             with self.assertRaises(AsmError, msg=bad): assemble(LINES + bad + "\nw: jmp w")
-        self.assertEqual(assemble(LINES + "frame.B d +d3 pair quiet nrzi msg nb to\nw: jmp w")[0][0], 0x05FF)
+        self.assertEqual(assemble(LINES + "edge.A ck 1\nframe.B d +d3 pair quiet nrzi msg nb to\nw: jmp w")[0][1], 0x05FF)
+
+    def test_what_a_frame_leaves(self):
+        pair = "frame.A d +d2 nrzi pair msg\n"
+        for before, after in (("mov.A sb c", "cmp sb c"), ("mov.A sa c\nget.A d", "")):       # old bits move up, or down
+            test = f"{after}\nbf w" if after else "bsa1 w"
+            self.bad(f"{pair}ldi c 1\n{before}\n{pair}{test}\nset.A ck 1 +d1\nw: jmp w", "only one party")
+        self.ok(f"{pair}ldi c 1\nmov.A sb c\n{pair}cmpb sb c\nbf w\nset.A ck 1 +d1\nw: jmp w")
+        self.ok(f"{pair}ldi c 1\nmov.A sb c\n{pair}{pair}cmp sb c\nbf w\nset.A ck 1 +d1\nw: jmp w")
+        self.bad(f"{pair}anc.A\nframe.A d +d2 nrzi pair to\nw: jmp w", "timeout from a T that is private")
 
     def test_nonblocking_pull_tells_only_its_party(self):
         self.bad("s: edge.A ck 1\n pull.A nb\n bf s\n edge.A ck 0\n jmp s", "only one party")

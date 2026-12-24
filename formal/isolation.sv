@@ -28,6 +28,14 @@ module isolation (
         .f_th0(th[g]), .f_fifo0(ff[g]), .f_shared(sh[g]), .f_exec0(ex[g]), .f_fetch(fe[g]), .dbg());
   end endgenerate
 
+  function [4:0] enders(input [159:0] m);
+    integer e;
+    begin
+      enders = 5'd0;
+      for (e = 0; e < 16; e = e + 1) enders = enders + {4'd0, m[10*e + 8] && !m[10*e + 9]};
+    end
+  endfunction
+
   reg init = 1'b1;
   always @(posedge clk) init <= 1'b0;
 
@@ -56,8 +64,11 @@ module isolation (
     // queue pointers agree with the fill level (ff = {tx: wp rp level ends entries, rx: the same})
     txq:     assert (ff[0][355:352] == ff[0][351:348] + ff[0][346:343] && ff[0][347:343] <= 5'd16);
     rxq:     assert (ff[0][177:174] == ff[0][173:170] + ff[0][168:165] && ff[0][169:165] <= 5'd16);
-    burst:   assert (!th[0][49] || th[0][143]);          // bst implies busy; lockstep.sv relies on it
-    frame:   assert (!th[0][107] || (th[0][143] && !th[0][49]));   // and so does cst, without bst
+    // and `whole` counts exactly the entries that end a message without another chained to it
+    txe:     assert (ff[0][342:338] == enders(ff[0][337:178]));
+    rxe:     assert (ff[0][164:160] == enders(ff[0][159:0]));
+    burst:   assert (!th[0][49] || th[0][153]);          // bst implies busy; lockstep.sv relies on it
+    frame:   assert (!th[0][117] || (th[0][153] && !th[0][49]));   // and so does cst, without bst
     clocks:  assert (sh[0][67:34] == sh[1][67:34]);
     decode:  assert (ex[0][17:16] == ex[1][17:16] && sh[0][0] == sh[1][0]);
     if (ex[0][17]) words: assert (ex[0][15:0] == ex[1][15:0]);
