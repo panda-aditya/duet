@@ -1,0 +1,43 @@
+; 1-Wire: reset, presence and byte slots. A is the controller, B a device.
+; Open drain (set od = 1). d1 = 6 us, d2 = 48 us, d3 = 430 us.
+; A message is the bytes of one transaction; A sends 0xff where it wants to read. Each ends in a reset.
+; B gives one byte per byte on the wire, 0xff to listen, the last one tagged RESTART.
+.line dq 0
+
+        set.A   dq 1
+        anc.A
+        edge.A  dq 0 +d1        ; the first reset: 60 us here, 430 more below
+        chk     dq 0 +d2
+        chk     dq 0 +d1
+        chk     dq 0 +d1
+reset:  edge.A  dq 1 +d3
+        set.B   dq 0 +d2        ; presence, 48 to 114 us after the release
+        chk     dq 0 +d1
+        chk     dq 0 +d1
+        chk     dq 0 +d1        ; A looks after 66 us
+        set.B   dq 1 +d2
+        bnf     here
+        fault                   ; nobody answered
+here:   chk     dq 1 +d3
+        clr
+        ldi     x 1
+        pull.A
+        pull.B
+        anc.A
+next:   ldi     c 8
+bit:    edge.A  dq 0 +d1        ; every slot starts with A pulling low
+        put.B   dq lsb
+        put.A   dq +d1 lsb      ; a 1 lets go after 6 us
+        get.A   dq +d1 lsb      ; everyone looks after 12 us
+        set.B   dq 1 +d2
+        put.A   dq x            ; slot over after 60 us, unless this is a reset
+        chk     dq 0 +d1
+        bnf     reset           ; still low after 66 us: it is
+        djnz    bit
+        push.A  hi
+        bnlast  more
+        ldi     x 0             ; that was the last byte: hold the next slot low
+more:   pull.A
+        pull.B
+        anc.A
+        jmp     next

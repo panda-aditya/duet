@@ -50,6 +50,8 @@ module duet_thread (
 `ifdef FORMAL
     output wire [`DUET_F_THREAD-1:0] f_state,
     output wire [155:0] f_key,
+    input  wire         f_load,      // start from f_init: lockstep.sv only, tied low in duet_core
+    input  wire [143:0] f_init,
 `endif
     output wire [7:0]  flags
 );
@@ -404,6 +406,12 @@ module duet_thread (
         3'd6: k   <= cfg_wd;
         default: y <= cfg_wd;
       endcase
+`ifdef FORMAL
+      if (f_load) begin
+        {role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
+        run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0;
+      end
+`endif
     end
   end
 
@@ -414,7 +422,7 @@ module duet_thread (
       busy, fresh, armed, kind, tgt, ln, ln2, tosel, v, v2, tog, rel, wired, hard, chk, lsb, strm,
       bst, bstm, bcpha, blead, bclk, bs, bda, bdb, bdt, phase, need, pusha, pushb, nd, ns, smp,
       drv_oe, drv_val};
-  assign f_key = {o, c, d3, d2, d1, map, sb, sa, t, synced, muted, ended, f, late, busy, run, role, od[0], 2'd0};
+  assign f_key = {o, c, d3, d2, d1, map, sb, sa, t, synced, muted, ended, f, late, busy, run, role, od[0], 1'b0, bst};
 `endif
 
   always @* case (cfg_addr)

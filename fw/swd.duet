@@ -1,0 +1,102 @@
+; Arm Serial Wire Debug. A is the debugger, B the target. d1 = half an SWCLK period.
+; A's message: the request byte; for a write, also 4 data bytes and the parity bit in a fifth.
+; B's queue: the acknowledge (1 = OK, 2 = WAIT, 4 = FAULT); for a read, 4 data bytes and parity.
+; Everything is LSB first. The 3-bit acknowledge and the parity bit arrive in the top bits of a byte.
+; A changes SWDIO after the falling edge, B after the rising edge; both are read on the rising edge.
+.line ck 0
+.line io 1
+
+        set.A   ck 0
+        set.A   io 0
+next:   clr
+        ldi     sa 0
+        ldi     sb 0
+        pull.A
+        anc.A
+        ldi     c 8
+req:    put.A   io lsb
+        edge.A  ck 1 +d1
+        get.A   io lsb
+        edge.A  ck 0 +d1
+        djnz    req
+        push.A  hi
+        rel.A   io              ; turnaround
+        pull.B  nb
+        anc.A
+        edge.A  ck 1 +d1
+        ldi     c 3
+ack:    put.B   io lsb
+        edge.A  ck 0 +d1
+        edge.A  ck 1 +d1
+        get.B   io lsb
+        djnz    ack
+        push.B  hi
+        ldi     y 0
+        ldih    y 0xe0
+        mov     x sb
+        and     x y
+        ldih    y 0x20
+        cmp     x y
+        bf      noack           ; anything but OK: no data
+        ldih    y 0x04          ; bit 2 of the request: read or write
+        mov     x sa
+        and     x y
+        cmp     x y
+        ldi     x 1
+        ldi     y 4
+        bf      write
+
+read:   pull.B
+        anc.A
+        ldi     c 8
+rbit:   put.B   io lsb
+        edge.A  ck 0 +d1
+        edge.A  ck 1 +d1
+        get.B   io lsb
+        djnz    rbit
+        push.B  hi
+        cmp     y x
+        sub     y x
+        bf      read
+        pull.B
+        anc.A
+        put.B   io lsb          ; parity
+        edge.A  ck 0 +d1
+        edge.A  ck 1 +d1
+        get.B   io lsb
+        push.B  hi
+noack:  rel.B   io              ; turnaround
+        anc.A
+        edge.A  ck 0 +d1
+        edge.A  ck 1 +d1
+        edge.A  ck 0 +d1
+drop:   blast   done            ; a refused write leaves data in the queue
+        pull.A
+        jmp     drop
+
+write:  rel.B   io              ; turnaround
+        anc.A
+        edge.A  ck 0 +d1
+        edge.A  ck 1 +d1
+        edge.A  ck 0 +d1
+wbyte:  pull.A
+        anc.A
+        ldi     c 8
+wbit:   put.A   io lsb
+        edge.A  ck 1 +d1
+        get.A   io lsb
+        edge.A  ck 0 +d1
+        djnz    wbit
+        push.A  hi
+        cmp     y x
+        sub     y x
+        bf      wbyte
+        pull.A
+        anc.A
+        put.A   io lsb          ; parity
+        edge.A  ck 1 +d1
+        get.A   io lsb
+        edge.A  ck 0 +d1
+        push.A  hi
+done:   set.A   io 0
+        jmp     next

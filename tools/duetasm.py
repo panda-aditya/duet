@@ -105,7 +105,7 @@ def check_shared(words, origin=0):
         elif op == 1:
             q.discard("t")
             if w >> 2 & 3:
-                q.discard("f")
+                q.add("f")                    # the party that made the edge knows nothing of a timeout
         elif op == 4:
             q.discard("b")                    # one shared bit does not make the rest of a word shared
             if who == PARTY["A"]:             # sa0 is bit 0 of sa, all that bsa1 and bsa0 look at

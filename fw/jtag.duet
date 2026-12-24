@@ -1,0 +1,31 @@
+; JTAG, any length. A is the controller, B the device. d1 = half a TCK period.
+; A's queue: pairs of bytes, TMS then TDI, both LSB first, 8 clocks per pair, no LAST tag.
+; B's queue: TDO, a byte per 8 clocks. TCK rests low while a queue is empty.
+; Received from A: two bytes per 8 clocks, the bits in the order TMS, TDI, TMS, TDI ... from the LSB.
+.line tck 0
+.line tms 1
+.line tdi 2
+.line tdo 3
+
+        set.A   tck 0
+        ldi     y 0
+next:   pull.A
+        mov.A   x o
+        pull.A
+        pull.B  nb
+        anc.A
+        ldi     c 8
+bit:    put.A   tms x
+        crc.A   x y lsb         ; with y = 0: x >> 1
+        put.A   tdi lsb
+        put.B   tdo lsb         ; TDO changes on the falling edge
+        edge.A  tck 1 +d1
+        get.A   tms lsb
+        get.A   tdi lsb
+        get.B   tdo lsb
+        edge.A  tck 0 +d1
+        djnz    bit
+        push.A
+        push.A  hi
+        push.B  hi
+        jmp     next

@@ -18,6 +18,23 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
+      # timing, power and routing reports, wanted most when the build has failed
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports
+          if-no-files-found: ignore
+          path: |
+            runs/wokwi/resolved.json
+            runs/wokwi/*-stapostpnr/summary.rpt
+            runs/wokwi/*-stapostpnr/*/*.rpt
+            runs/wokwi/*irdropreport*/**/*.rpt
+            runs/wokwi/*irdropreport*/**/*.log
+            runs/wokwi/*-globalrouting/*.log
+            runs/wokwi/*-detailedrouting/*.log
+            runs/wokwi/*-netgen-lvs/reports/*
+
   precheck:
     needs: gds
     runs-on: ubuntu-26.04
