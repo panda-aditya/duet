@@ -50,6 +50,9 @@ None of the 150 entries' READMEs searched on 24 Dec describes this. The nearest:
 dhruvauppaluri's answers for a device after it was unplugged, from the next message on; wirelingo reloads one core while others run.
 fonsResearch's monitor already says which side broke the protocol, so don't claim that. These are their own descriptions; their code was not read.
 
+**Also unclaimed in those READMEs: one program as USB host, device and silent analyser.** USB by itself is not new here: by their own account
+Nuntius models full speed, dhruvauppaluri's enumerates, escapement ran it on an FPGA, and kdp1965 and varrahan have low speed.
+
 What may also set Duet apart, not yet checked against them: all parties proved to hold the same T, samples and F after every
 step, with `LATE` exactly when one can't; the proof that no thread can disturb another; an assembler that refuses programs whose parties
 could part unnoticed.
@@ -62,6 +65,9 @@ could part unnoticed.
 | Each program agrees with independent Python devices, on the side of A and on the side of B | same |
 | SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
 | CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
+| **USB at low speed (1.5 Mbit/s) and full speed (12 Mbit/s)**, one image as host, device and analyser: enumeration by an outside host and of an outside device, NAK, bad CRCs, timeouts, a bus reset, noise and cut packets. As a device it answers 2 bits after a packet at low speed and 5.4 to 6.2 at full speed; hosts wait 16 | tests `usb_*` |
+| Full speed from a far end 0.25% off speed, low speed 1.5% off | tests `usb_listen_*` |
+| HDLC frames with NRZI, 2% off speed, aborts at seven places | tests `hdlc_*` |
 | An understudy takes over from a target or a controller that dies, at 22 and 47 different moments; without it, the next message is lost after 7 of 22 deaths in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
 | **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
 | **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F. Exactly the parties that come too late are `LATE`, every party drives what it should on every clock, and T, F and the sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
@@ -107,6 +113,8 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 - **LATE is now honest.** An observer that finds an edge already there used to take a wrong T silently. It raises `LATE`.
   An edge that a party makes late counts from when it was made.
 - **Burst unit** (`stream`, `burst`): a small state machine per thread. It keeps the A/B/monitor meaning.
+- **Frame unit** (`frame`): frames with the clock in the data. The framing (stuffing, NRZI, flags or a pair with both lines low) is in
+  hardware; PIDs, addresses, handshakes, CRC polynomials and turnaround are in the program. The queues grew from 4 and 8 to 16 words for it.
 - **IR-drop check.** The SRAM's LEF blocks Metal4 where the GDS has none, and OpenROAD since 26.4 calls every power
   stripe across it a short. librelane_plugin_sram_irdrop.py runs the check on a scratch copy without that blockage, after comparing
   the LEF with the GDS. The LEF, the GDS and everything delivered are untouched. The organisers have not ruled on
@@ -131,7 +139,9 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 
 ## Known limits
 
-1. SPI at 10 MHz is the ceiling at 60 MHz. No USB or Ethernet: they need line coding and faster sampling.
+1. SPI at 10 MHz is the ceiling at 60 MHz. No Ethernet: 10BASE-T is Manchester at 20 Mbaud, 3 clocks per half bit.
+   USB at full speed: data packets of up to 8 bytes (docs/info.md), and a monitor's queue overflows if the traffic doesn't pause. The
+   microcontroller keeps the data toggles and descriptors. Not tested: hubs (PRE), isochronous packets, real cables.
 2. Lockstep is proved per step and within bounds (offsets up to 6 clocks, start times within 8). That a whole program stays
    in step is an argument from there, on paper, resting on the assembler's checks. Timeouts, `stream` and queues are only
    tested. (audit)

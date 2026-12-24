@@ -1304,6 +1304,29 @@ async def usb_listen_full_speed(dut):
     for i, off in enumerate((0.9975, 1.0025)): await usb_listen(dut, 5, 5 * off, 0, 4 + i)
 
 
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def usb_noise_and_cut_packets(dut):
+    """A spike, a packet that stops without an end, and a line stuck low: the next good packet still gets through."""
+    b = await bench(dut); await b.load("usb_line"); dut.pull_down.value = 2; got = {1: [], 2: []}
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0, 1], (1, 5, 1))
+    await b.clocks(100); good = [0xC3, 1, 2, 3]
+
+    class Wave:
+        def __init__(self, at, levels): self.at, self.levels = at, levels
+        def step(self, n, pads, drive):
+            k = (n - self.at) // 5
+            if 0 <= k < len(self.levels): drive(0, self.levels[k]); drive(1, 1 - self.levels[k])
+    whole = [lv for lv in UsbWire(0, 1, 5).levels([0x4B, 9, 8, 7]) if lv is not None]
+    for cut in ([0], [0, 1, 0], whole[:9], whole[:21], whole[:27], [0] * 40):
+        b.devices[:] = [Wave(b.n + 10, cut)]; await b.clocks(5 * len(cut) + 60)
+        for t in got: await drain(b, t, []); await drain(b, t, [])
+        far = UsbWire(0, 1, 5); b.devices[:] = [far]; far.send(good); await b.clocks(400)
+        for t in got:
+            got[t] = []; await drain(b, t, got[t]); await drain(b, t, got[t])
+            assert frames(got[t]) == [good], (cut, t, got[t])
+            assert not (await b.read(STATUS, 1, t))[0] & (FAULT | OVF)
+
+
 async def hdlc(dut, bit, off, seed):
     """A node outside, off speed, and A in turn. B and a monitor hear both."""
     b = await bench(dut); await b.load("hdlc"); rnd = random.Random(seed)
@@ -1338,6 +1361,53 @@ async def hdlc_slow(dut): await hdlc(dut, 100, 1.02, 6)
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def hdlc_fast(dut): await hdlc(dut, 24, 0.98, 7)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def hdlc_abort(dut):
+    """A sender gives up in mid-frame, at many different bits: that frame is reported bad, the next one arrives."""
+    b = await bench(dut); await b.load("hdlc"); bit = 24; good = [0x55, 0xAA, 0x0F]
+    for t, role in ((1, B), (2, MONITOR)): await b.run(t, role, [0], (1, bit, 1))
+    for cut in range(29, 48, 3):                                 # 12 idle bits, the flag, then at least a byte
+        node = HdlcNode(0, bit, [[0x12, 0x34, 0x56]], b.n + 100); lv = node.wave[cut - 1]
+        node.wave = node.wave[:cut] + [lv] * 25; b.devices[:] = [node]; await b.clocks(100 + bit * (cut + 25))
+        for t in (1, 2):
+            s = (await b.read(STATUS, 1, t))[0]; assert s & FAULT and not s & (LATE | OVF), (cut, t, hex(s))
+            await b.write(STATUS, [0], t); await drain(b, t, []); await drain(b, t, [])
+        nxt = HdlcNode(0, bit, [good], b.n); nxt.wave = [lv if w else 1 - lv for w in nxt.wave]      # NRZI: either level
+        b.devices[:] = [nxt]; await b.clocks(bit * len(nxt.wave) + 100)
+        for t in (1, 2):
+            got = []; await drain(b, t, got)
+            assert frames(got) == [good + crc_lsb(good, 0x8408)], (cut, t, got); await b.clean(t)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_sender_runs_dry(dut):
+    """The queue was full, so the frame began, but the rest never came: LATE, the pins let go, and the next frame is whole."""
+    b = await bench(dut); await b.load("usb_line"); dut.pull_down.value = 2
+    far = UsbWire(0, 1, 20); b.devices.append(far)
+    await b.run(0, A, [0, 1], (1, 20, 1))
+    await b.write(TX, [0xC3] + [1] * 14, 0); await b.clocks(3000)
+    assert far.starts == []                                      # neither whole nor full: nothing goes out
+    await b.write(TX, [1], 0); await b.clocks(20 * 9 * 20)
+    assert (await b.read(STATUS, 1, 0))[0] & LATE and len(far.starts) == 1 and not far.active
+    assert int(dut.uio_oe.value) & 3 == 0
+    await b.write(STATUS, [0], 0); await b.write(TX, message([0x4B, 7, 8]), 0); await b.clocks(20 * 60)
+    assert far.packets[-1] == [0x4B, 7, 8]; await b.clean(0)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def frame_joined_too_late(dut):
+    """A listener started in the middle of a packet never takes it for a good one, and hears the next."""
+    b = await bench(dut); await b.load("usb_line"); dut.pull_down.value = 2
+    far = UsbWire(0, 1, 20); b.devices.append(far); good = [0x4B, 1, 2, 3]; body = [0xC3, 0x80, 0x01, 0x80, 0x55]
+    for bits in range(9, 50, 4):
+        await b.write(CFG, [0], 1, CTRL); await b.write(STATUS, [0], 1); await drain(b, 1, []); await drain(b, 1, [])
+        far.send(body); await b.clocks(20 * bits); await b.run(1, B, [0, 1], (1, 20, 1))
+        await b.clocks(20 * (75 - bits)); got = []; await drain(b, 1, got)
+        assert body not in frames(got), (bits, got)
+        far.send(good); await b.clocks(20 * 60); got = []; await drain(b, 1, got)
+        assert frames(got) == [good], (bits, got)
 
 
 # ---- USB: tokens, data and handshakes -----------------------------------------------------------------------

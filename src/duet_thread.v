@@ -360,10 +360,10 @@ module duet_thread (
                 if (cbad || rn != 3'd6) begin x <= 16'd0; sb <= 16'd0; end
               end else begin chunt <= 1'b0; cany <= 1'b0; cbad <= 1'b0; rn <= 3'd0; x <= 16'hFFFF; end
             end else if (rones >= clim) begin                 // here belongs a stuffed 0
-              if (rbit && !cflag) cbad <= 1'b1;
-              if (rones == 3'd6 && cflag) begin               // seven ones: the sender gave up
-                if (cany && !chunt) begin cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sb <= 16'd0; end
-                else chunt <= 1'b1;
+              // Seven ones never come inside a frame: the sender gave up, or it was noise and the line is idle again.
+              if (rbit && (!cflag || rones == 3'd6)) begin
+                if (cflag && (chunt || !cany)) chunt <= 1'b1;
+                else begin cdone <= 1'b1; t <= nowl; old <= 1'b0; f <= 1'b1; x <= 16'd0; sb <= 16'd0; end
               end
             end else if (chunt) begin
               if (rbit && !cflag) begin                       // the end of the sync

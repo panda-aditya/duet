@@ -18,3 +18,5 @@ The competition allows AI tools and asks entrants to describe their use.
 - 24 Dec 2026, last: with the hardware frozen, Claude wrote the WS2812 and DALI programs, their reference devices and tests.
 - 24 Dec 2026, evening: Claude searched other entries' READMEs, found that the central idea was shared, and proposed and wrote the I2C understudies
   after Aditya asked for something to set the design apart.
+- 24 Dec 2026, night: Claude proposed and wrote the frame unit with the USB and HDLC programs, their reference devices, tests, simulation of the
+  lockstep claim and planted bugs. That simulation found a bug the tests had missed: the first byte of a USB packet was not stuffed.
