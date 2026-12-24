@@ -110,6 +110,11 @@ Tiny Tapeout's own build and precheck of it: GitHub run 51649892760, result stil
 | Slowest edge | 2.5016 ns at one pin in the slow corner, where the library allows 2.5; 122 pins there miss our own 1 ns target |
 | Area | 53% of the core, memory included |
 
+Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them.
+
+The slowest edge is on a wire that the detailed router took the long way round (765 um for 165), which the repair before it can't foresee. With
+`GRT_DESIGN_REPAIR_MAX_SLEW_PCT` 30 setup rises to +0.93 ns and only 24 pins miss 1 ns, but another wire then takes 3.14 ns.
+
 It took synthesis module by module (below), density 50%, and a hold margin of 0.1 ns after global routing: with 0.05, seven paths failed hold by up to 0.036 ns.
 
 **The design before the frame unit**, tag `safe-60mhz`: the fallback. 60 MHz closes in every corner, on GitHub run 51543242748 (branch `exp/rcgrt`).
