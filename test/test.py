@@ -498,6 +498,7 @@ async def only_a_and_b_drive(dut):
     await b.write(PROG, [0x2900, 0xC001])                         # set d 0 for everyone (the assembler refuses it); loop
     await b.run(0, MONITOR, [0, 1]); await b.clocks(100)
     assert int(dut.pads.value) >> 1 & 1
+    await b.write(CFG, [0], 0, CTRL)                              # or it runs on through the program being loaded
     await b.asm("set.B d 0\n ldi x 1\n ldi y 0\n cmp.B x y\n quit.B\n l: jmp l")
     await b.run(0, B, [0, 1]); await b.clocks(400)
     assert [v for _, v in rec.ev][-2:] == [0, 2], rec.ev         # down, and up again
