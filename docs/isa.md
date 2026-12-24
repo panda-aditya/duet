@@ -86,7 +86,7 @@ Every byte goes to the hosts of the others as it comes, the first of a frame mar
 the other party's host, not a monitor's. Afterwards, for every party:
 
 - T is the moment the pair went idle, or the time of a sample inside the closing flag;
-- F says that the frame was bad: cut inside a byte, badly stuffed, empty, or timed out. Then `x` and `sb` are 0;
+- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), empty, or timed out. Then `x` and `sb` are 0;
 - `sb` holds the first byte of this frame, and above it that of the frame before; `sa` the last 16 bits;
 - `x` is a CRC with polynomial `y`, bits reversed, that started from all 1s. With `pair` it leaves out the first byte. With `flag`
   it has also taken in the first six bits of the closing flag. Either way a good frame leaves a constant.

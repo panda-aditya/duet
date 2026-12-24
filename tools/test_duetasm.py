@@ -5,6 +5,7 @@
 """
 import pathlib, unittest
 from duetasm import AsmError, assemble
+from duethost import hdlc_message, usb_data, usb_token
 
 FW = pathlib.Path(__file__).parent.parent / "fw"
 LINES = ".line ck 0\n.line d 1\n"
@@ -120,6 +121,15 @@ class Shared(unittest.TestCase):
 
     def test_nonblocking_pull_tells_only_its_party(self):
         self.bad("s: edge.A ck 1\n pull.A nb\n bf s\n edge.A ck 0\n jmp s", "only one party")
+
+
+class HostWords(unittest.TestCase):
+    def test_usb_and_hdlc(self):
+        """Against packets and check values from the literature."""
+        low = lambda words: bytes(w & 255 for w in words).hex()
+        self.assertEqual(low(usb_token(0x2D, 0, 0)), "2d0010")
+        self.assertEqual(low(usb_data(0, bytes.fromhex("8006000100004000"))), "c38006000100004000dd94")
+        self.assertEqual(low(hdlc_message(b"123456789"))[-4:], "6e90")
 
 
 if __name__ == "__main__":

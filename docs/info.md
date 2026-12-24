@@ -3,12 +3,12 @@
 Duet is a protocol emulator with four threads. A program describes both sides of a conversation,
 and each thread plays one party: A, B or a silent monitor. The same image is therefore the
 controller, the target and the bus analyser. There are images for UART, SPI, I2C, CAN, 1-Wire, PS/2,
-JTAG, SWD and clocked words of any length. See [isa.md](isa.md).
+JTAG, SWD, WS2812, DALI, HDLC, USB at low and full speed, and clocked words of any length. See [isa.md](isa.md).
 
 The threads take turns, one instruction per clock, from one 1024 x 16 program memory. A separate
 event unit in each thread drives and samples pins on every clock, so pin timing has one-clock
 resolution and does not depend on what the other threads do. It can also run whole bursts of
-clocked bits by itself, at up to 10 MHz.
+clocked bits by itself, at up to 10 MHz, and whole frames that carry their clock in the data, at up to 12 Mbit/s.
 
 **Physical lines.** 0-7 are `uio[7:0]`. 8-10 are outputs on `uo[4:2]`. 11-15 are inputs on `ui[7:3]`.
 If threads drive the same line, a 0 wins. A line that nobody drives floats on `uio` and is high on `uo`.
@@ -37,10 +37,16 @@ off the pins at once, even without a clock. Put bytes in
 the transmit queue with the last one tagged. `test/test.py` does this for every protocol, and
 `tools/duethost.py` has the words. The head of each program in `fw/` says which lines and offsets it needs.
 
+**Queues at full speed.** A USB packet at 12 Mbit/s brings a byte every 40 clocks or so, and the host port at clk/8 moves a word in 128. The
+queues hold 16 words, so a longer packet outruns the port. At full speed use data packets of up to 8 bytes: they
+fit, together with their token, and read them before the next. At low speed (320 clocks a byte) there is no such limit.
+
 ## External hardware
 
 The pins are 3.3 V and digital. I2C, 1-Wire and PS/2 need pull-ups, and CAN a transceiver with a pull-up on TXD. DALI needs its
 16 V bus interface, and WS2812 LEDs run at 5 V may need a level shifter.
+USB: D+ and D- on two `uio` lines through about 27 ohms each. A device needs 1.5 kOhm from 3.3 V to D+ (full speed) or D- (low speed), a
+host 15 kOhm from each to ground. The pins are plain 3.3 V drivers, not certified USB transceivers.
 
 **Clock.** Threads that talk to each other over a pin rely on a signal going out through the pad and back in
 within one clock period. At 60 MHz that is 16.7 ns. If the parties disagree by a clock (`LATE`, or wrong data at

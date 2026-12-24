@@ -27,5 +27,35 @@ def can_message(ident, data=(), remote=None):
     return message([ident >> 9 << 6, ident >> 1 & 255, (ident & 1) << 7 | (remote is not None) << 6 | n, *data])
 
 
+def _crc16(data, poly):
+    r = 0xFFFF
+    for byte in data:
+        r ^= byte
+        for _ in range(8): r = r >> 1 ^ (poly if r & 1 else 0)
+    r ^= 0xFFFF
+    return [r & 255, r >> 8]
+
+
+def usb_key(address, endpoint):
+    """The last two bytes of a token: `k` of a device for fw/usb.duet, also written while it runs."""
+    v, r = address | endpoint << 7, 0x1F
+    for i in range(11): r = r >> 1 ^ (0x14 if (r ^ v >> i) & 1 else 0)
+    return v | (r ^ 0x1F) << 11
+
+
+def usb_token(pid, address, endpoint, chain=False):
+    """SETUP 0x2d, OUT 0xe1, IN 0x69. `chain` one to the data message that follows it: neither goes out without the other."""
+    k = usb_key(address, endpoint)
+    return message([pid, k & 255, k >> 8], RESTART if chain else LAST)
+
+
+def usb_data(toggle, data):
+    return message([0x4B if toggle else 0xC3, *data, *_crc16(data, 0xA001)])
+
+
+def hdlc_message(data):
+    return message([*data, *_crc16(data, 0x8408)])
+
+
 def message(data, end=LAST):
     return [b | (end if i == len(data) - 1 else 0) for i, b in enumerate(data)]
