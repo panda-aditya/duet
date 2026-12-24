@@ -1,0 +1,17 @@
+; HDLC frames, bit synchronous without a clock line: flag, bytes with a 0 after every five ones, CRC, flag.
+; A sends one frame per message, CRC included. B and a monitor pass on the bytes; a bad frame sets FAULT.
+; d2 = one bit. NRZI, as in SDLC, AIS and AX.25 at 9600 bit/s: a 0 changes the level. The line idles in ones.
+.line d 0
+
+        set.A   d 1
+        ldi     y 0x08
+        ldih    y 0x84          ; the CRC of X.25, bits reversed
+next:   clr
+        frame.A d +d2 nrzi flag msg
+        bf      bad
+        ldi     sb 0x0b        ; what the CRC of a good frame leaves, with the first six bits of the flag
+        ldih    sb 0x9f
+        cmp     x sb
+        bnf     next
+bad:    fault
+        jmp     next

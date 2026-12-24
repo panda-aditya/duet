@@ -1,0 +1,12 @@
+; USB packets, line level: whoever has something to send sends it. For the frame unit's tests and for a pure analyser.
+; A sends one packet per message: its PID, then the rest. B and a monitor pass every packet on, first byte marked.
+; d2 = one bit: 5 clocks at full speed, 40 at low speed. Line dp idles high: D+ at full speed, D- at low speed.
+.line dp 0
+.line dm 1
+
+        ldi     y 0x01
+        ldih    y 0xa0          ; the CRC-16 of USB, bits reversed
+        ldi     sa 0
+next:   clr
+        frame.A dp +d2 nrzi pair msg
+        jmp     next

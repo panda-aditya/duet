@@ -1,0 +1,50 @@
+; USB transactions: A is the host, B a device, and a monitor sees all of it. One image for full and low speed.
+; A message in A's queue is one packet: the PID, then its bytes with their CRC. SETUP and OUT tokens need the data
+; packet as the next message. A acknowledges what it reads. B answers by itself, in time: a good data packet with an
+; ACK, an IN token with the packet waiting in its queue, PID first, or with a NAK if there is none.
+; K = the token's last two bytes for B's address and endpoint: 7 bits, 4 bits, CRC5. The host sets it, also while B runs.
+; d1 = how long to wait for an answer (16 bits), d2 = one bit: 5 clocks at full speed, 40 at low speed.
+; B hears of data packets for it, and once they are accepted, of the token they came with: 0x2d is SETUP, 0xe1 OUT.
+; Line dp idles high: D+ at full speed, D- at low speed.
+; At full speed the next packet may start 10 clocks after the last, and its sync gives us 30 more. So no path from one
+; `frame` to the next has more than 9 instructions, the second `frame` included.
+.line dp 0
+.line dm 1
+
+        ldi     y 0x01
+        ldih    y 0xa0          ; the polynomial of CRC16, bits reversed
+        ldi     sa 0
+again:  ldi     c 0x69          ; the PID of an IN token
+        ldih    o 0x5a          ; B's answer to it without data: NAK
+next:   clr
+        frame.A dp +d2 nrzi pair msg quiet
+        bf      next            ; garbled, or no byte at all: a bus reset, or low speed's keep-alive
+        cmpb    sb c
+        bnf     in
+        ldi     x 0xa5
+        cmpb    sb x
+        bnf     next            ; start of frame
+                                ; SETUP or OUT: the data follows
+        cmp.B   sa k
+        quit.B                  ; not for me
+        frame.A dp +d2 nrzi pair msg to
+        ldi     c 0x01
+        ldih    c 0xb0          ; what CRC16 leaves of a good packet
+        cmp     x c
+        bf      again           ; no answer: A tries again
+        ldih    o 0xd2          ; ACK
+        mov     sa sb           ; the first bytes of the data and, above it, of the token
+        frame.B dp +d2 nrzi pair to
+        push.A  sa              ; one byte further: the token's
+        jmp     again
+
+in:     cmp.B   sa k
+        quit.B
+        frame.B dp +d2 nrzi pair msg nb to
+        ldi     c 0x01
+        ldih    c 0xb0
+        cmp     x c
+        bf      again           ; also after a NAK or silence
+        ldih    o 0xd2
+        frame.A dp +d2 nrzi pair to
+        jmp     again

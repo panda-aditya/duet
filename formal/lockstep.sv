@@ -18,6 +18,9 @@
 //      open drain or not
 //   2  an offer followed by the edge that the offering party chose
 //   3  a burst of 1 to 3 bits, half period of HALF to MAXD clocks
+//   4  a frame with a message of two bytes, bits of 4 to MAXD clocks; by simulation only. All have to look within
+//      8 bits of T, or 1 if it is framed by flags. They then agree on T, F, SA, SB and the CRC, and have
+//      received what was sent.
 // Each party starts at its own arbitrary moment. Once all are idle nothing changes any more, so the
 // claim is checked once, at the end.
 // Bounds: offsets up to MAXD clocks, T from 40 clocks ago to 12 ahead, start times within 8 clocks.
@@ -78,7 +81,7 @@ module lockstep #(parameter MAXD = 6) (
   always @(posedge clk) if (restart) begin now <= 16'd999; nowl <= 16'd996; end
                        else begin now <= now + 16'd1; nowl <= nowl + 16'd1; end
   wire [15:0] d1 = {13'd0, i_d1}, d2 = {13'd0, i_d2}, d3 = {13'd0, i_d3}, t0 = 16'd960 + {10'd0, i_t};
-  wire [3:0]  op  = (`STEP == 1) ? `OP : (`STEP == 2) ? 4'd6 : 4'd11;
+  wire [3:0]  op  = (`STEP == 1) ? `OP : (`STEP == 2) ? 4'd6 : (`STEP == 4) ? 4'd0 : 4'd11;
   wire [15:0] ir1 = {op, arg1}, ir2 = {4'd1, arg2};
   wire [3:0]  oe0, oe1, oe2, val0, val1, val2;
   // Pulled up. While the parties only sample, a device outside may do anything to the lines.
@@ -114,17 +117,20 @@ module lockstep #(parameter MAXD = 6) (
       end
     end
     assign idle[g] = !busy[g] && cnt == LAST;
+    wire pop; reg [1:0] sent = 2'd0;                                       // the queue of step 4
+    always @(posedge clk) if (load) sent <= 2'd0; else if (pop) sent <= sent + 2'd1;
     duet_thread u (.clk(clk), .rst_n(1'b1), .now(now), .nowl(nowl), .lines(s2),
         .x_en(en[g]), .ir(cnt == 0 ? ir1 : ir2), .pc(), .running(), .rd_val(), .rs_val(), .bit_o(),
         .alu_y(16'd0), .alu_f(1'b0), .cfg_we(1'b0), .cfg_addr(3'd0), .cfg_wd(16'd0), .cfg_rd(),
-        .clr_flags(1'b0), .tx_lost(1'b0), .tx_valid(1'b0), .tx_data(10'd0), .tx_pop(), .rx_full(1'b0), .rx_push(), .rx_data(),
+        .clr_flags(1'b0), .tx_lost(1'b0), .tx_valid(`STEP == 4 && !sent[1]), .tx_data({1'b0, sent[0], sent[0] ? i_o[8 +: 8] : i_o[0 +: 8]}),
+        .tx_pop(pop), .tx_whole(!sent[1]), .rx_full(1'b0), .rx_push(), .rx_data(),
         .drv_oe(oe), .drv_val(val), .map(), .flags(), .f_state(), .f_key(key), .f_load(load),
         .f_init({i_o[16*g +: 16], i_x[g], i_lst[g], ROLE, i_od[4*g +: 4], d1, d2, d3, 16'h3210, t0, i_sa, i_sb, i_c, i_f, i_end[g],
                  g == 2 ? 8'd0 : i_pin[8*g +: 8]}));
 
     // What this party has to drive, clock by clock: its starting state until `fire`, then the line as asked.
     localparam [1:0] ME = g;
-    wire        acts  = (`STEP != 3) && g != 2 && (who == ME || (`STEP == 1 && who == 2'd2));
+    wire        acts  = (`STEP < 3) && g != 2 && (who == ME || (`STEP == 1 && who == 2'd2));
     wire        makes = acts && (`STEP == 2 || op <= 4'd3);
     wire [15:0] begun = 16'd1001 + {13'd0, at1[3*g +: 3]};                 // its first clock on step 1
     wire [15:0] ready = `STEP == 2 ? begun + 16'd1 + {13'd0, gap[3*g +: 3]} : begun;
@@ -143,7 +149,7 @@ module lockstep #(parameter MAXD = 6) (
     // edge; whoever finds the edge there on its first look can't tell when it was, unless T says so.
     wire [15:0] look  = begun - 16'd3;
     wire [15:0] begin_ = t0 > begun ? t0 : begun;                          // a burst starts here
-    wire        tardy = `STEP == 3 ? (ME[0] != ir1[10] || g == 2) && begin_ >= clock1 + 16'd3 :
+    wire        tardy = `STEP == 4 ? 1'b0 : `STEP == 3 ? (ME[0] != ir1[10] || g == 2) && begin_ >= clock1 + 16'd3 :
                         makes ? irl[7:6] != 2'd0 && plan < ready :
                         world ? ir1[7:6] != 2'd0 && plan < look :
                         (`STEP == 2 || op == 4'd1) ? look >= made && look > t0 : 1'b0;
@@ -173,6 +179,11 @@ module lockstep #(parameter MAXD = 6) (
   reg  [3:0] ext_q = 4'hF;
   always @(posedge clk) ext_q <= load || restart ? 4'hF : ext;
 
+  // a frame: the length of a bit, and the last start that still sees where it begins (a look is 2 clocks earlier)
+  wire [2:0] cell_  = ir1[6] ? i_d3 : i_d2;
+  wire signed [15:0] window_ = $signed(t0) + (ir1[2] ? {13'd0, cell_} : {10'd0, cell_, 3'd0}) + 16'sd2 - 16'sd1001;
+  wire       shut   = window_[15];
+
   // The situations that the claim is about
   always @* begin
     legal = i_d1 <= MAXD && i_d2 <= MAXD && i_d3 <= MAXD && i_t <= 6'd52;
@@ -193,6 +204,10 @@ module lockstep #(parameter MAXD = 6) (
       if (ir2[9:8] != (ended0 ? ln2 : ln) || ir2[5] != (ended0 ? ir1[4] : ir1[5])) legal = 1'b0;
       if (pads0[ln] == ir1[5] || pads0[ln2] == ir1[4]) legal = 1'b0;
       if (other[ln] || other[ln2]) legal = 1'b0;
+    end else if (`STEP == 4) begin
+      if (!(who_a || who_b) || !ir1[7] || !ir1[5] || ir1[2:0] != {ir1[2], 2'b00} || ir1[3] == ir1[2]) legal = 1'b0;
+      if (cell_ < 3'd4 || !pads0[ln] || other[ln] || other[ln ^ 2'd1]) legal = 1'b0;
+      if (shut || at1[2:0] > window_ || at1[5:3] > window_ || at1[8:6] > window_) legal = 1'b0;
     end else begin
       if (ir1[7:6] == 2'd0 || half < `HALF) legal = 1'b0;
       // Whoever arrives after the clock's second edge has missed a pulse, and nothing on the pins can
@@ -224,7 +239,7 @@ module lockstep #(parameter MAXD = 6) (
   wire fair = late == tardy;                                               // LATE exactly where it has to be
   reg  strayed = 1'b0;                                                     // a drive that nobody asked for, or not then
   always @(posedge clk) if (restart || load) strayed <= 1'b0;
-    else if (`STEP != 3 && !(p[0].as_driven && p[1].as_driven && p[2].as_driven)) strayed <= 1'b1;
+    else if (`STEP < 3 && !(p[0].as_driven && p[1].as_driven && p[2].as_driven)) strayed <= 1'b1;
   reg  level = 1'b0;                                                       // the pad at the time asked for
   always @(posedge clk) if (load) level <= pads0[ln]; else if (now == plan + 16'd1) level <= pads[ln];
   wire [15:0] sa_x = op == 4'd4 && who_a ? (ir1[5] ? {level, i_sa[15:1]} : {i_sa[14:0], level}) : i_sa;
@@ -234,8 +249,14 @@ module lockstep #(parameter MAXD = 6) (
                   && p[0].k_f == f_x && (op != 4'd4 || (p[0].k_b == level && p[1].k_b == level && p[2].k_b == level))
                   && p[0].k_o == p[0].o_x && p[1].k_o == p[1].o_x && p[2].k_o == p[2].o_x);
 `ifdef SIM
+  // step 4: when the pair went from both low to idle, and what arrived
+  reg [15:0] rose = 16'd0; reg [3:0] pads_q = 4'hF;
+  always @(posedge clk) begin pads_q <= pads; if (pads[ln] && !pads_q[ln] && !pads_q[ln ^ 2'd1]) rose <= now - 16'd1; end
+  wire [15:0] msg = i_o[15:0];
+  wire framed = `STEP != 4 || (p[0].u.x == p[1].u.x && p[0].u.x == p[2].u.x && p[0].k_sb == {i_sb[7:0], msg[7:0]} && !p[0].k_f
+                && (ir1[2] || (p[0].k_sa == msg && p[0].k_t == rose)));
   assign was_late = late != 3'd0;
-  assign bad = cyc == `DONE_BY && (!all || drove || strayed || !fair || (tardy == 3'd0 && !(same_t && same_sa && same_sb && same_f && as_asked)));
+  assign bad = cyc == `DONE_BY && (!all || drove || strayed || !fair || (tardy == 3'd0 && !(same_t && same_sa && same_sb && same_f && as_asked && framed)));
 `else
   always @* if (cyc == `DONE_BY) begin
     if (tardy == 3'd0) begin

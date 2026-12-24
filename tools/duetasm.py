@@ -140,7 +140,7 @@ def check_shared(words, origin=0, apart=()):
         op, _, dt = dec(i)
         if i in apart:
             return False
-        return op in (1, 4, 5, 6, 8, 11) or (op in (2, 3) and dt != 0) or (
+        return op in (1, 4, 5, 6, 8, 11) or (op == 0 and words[i] >> 7 & 1) or (op in (2, 3) and dt != 0) or (
             op == 0 and words[i] >> 4 & 15 == CTL["halt"])
 
     def after(i, priv):                       # the private values once instruction i is done
@@ -148,6 +148,10 @@ def check_shared(words, origin=0, apart=()):
         q, one = set(priv), who != PARTY["all"]
         if op == 0 and w >> 4 & 15 == CTL["anc"]:
             q.add("t")
+        elif op == 0 and w >> 7 & 1:              # frame: all see the same bits, its end, and make the same crc of them
+            q -= {"t", "f", "b", "sb"}        # sa keeps old bits if the frame was short
+            (q.add if "y" in priv else q.discard)("x")
+            q.add("o")
         elif op == 1:
             # the party that makes the edge knows nothing of a timeout, and carries on in its own time
             q = q | {"t", "f"} if w >> 2 & 3 else q - {"t"}
@@ -189,6 +193,8 @@ def check_shared(words, origin=0, apart=()):
         if op in (9, 10):
             rd = R[(w >> 4 if op == 9 else w >> 9) & 7]
             return {rd, "sa0"} if rd == "sa" else {rd}
+        if op == 0 and w >> 7 & 1:
+            return {"o", "sa", "sa0", "sb", "x", "b", "f"}
         if op == 7:
             return set() if w >> 9 & 1 else {"o", "f"}
         if op == 3:
@@ -368,7 +374,8 @@ def _encode(tok, lines, labels):
     for t in [t for t in a if t.startswith("+")]:
         dt = DT[t] << 6
         a.remove(t)
-    flags = {t for t in a if t in ("lsb", "wired", "nb", "hi", "cpol", "cpha")}
+    flags = {t for t in a if t in ("lsb", "wired", "nb", "hi", "cpol", "cpha")
+             or name == "frame" and t in ("msg", "nrzi", "pair", "flag", "quiet", "to")}
     a = [t for t in a if t not in flags]
 
     def ln(s):
@@ -378,6 +385,17 @@ def _encode(tok, lines, labels):
         raise ValueError(f"{name} needs .A or .B: the party that does it")
     if name in CTL:
         return CTL[name] << 4 | p
+    if name == "frame":                       # frame.A line +d2|+d3 [msg] [nb] [nrzi] [pair [quiet]] [flag] [to]
+        if who not in ("A", "B"):
+            raise ValueError("frame needs .A or .B: the party that sends it")
+        if dt >> 6 not in (2, 3):
+            raise ValueError("frame needs +d2 or +d3: the length of a bit")
+        if not flags & {"pair", "flag"}:
+            raise ValueError("frame needs pair or flag: something has to mark its end")
+        if {"pair", "flag"} <= flags or "quiet" in flags and "pair" not in flags:
+            raise ValueError("pair or flag, not both, and quiet only with pair")
+        return (p | ln(a[0]) << 8 | 1 << 7 | (dt >> 6 & 1) << 6 | ("msg" in flags) << 5 | ("nrzi" in flags) << 4
+                | ("pair" in flags) << 3 | bool(flags & {"flag", "quiet"}) << 2 | ("nb" in flags) << 1 | ("to" in flags))
     if name == "edge":
         to = 0
         if len(a) > 2:

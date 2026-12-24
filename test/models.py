@@ -654,3 +654,164 @@ class Recorder:
 
 def pack(bits):
     return [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits) - 7, 8)]
+
+
+def crc_lsb(data, poly, init=0xFFFF):
+    """CRC-16 with bits reversed, inverted at the end, as USB (poly 0xA001) and X.25 (0x8408) send it."""
+    r = init
+    for byte in data:
+        r ^= byte
+        for _ in range(8): r = r >> 1 ^ (poly if r & 1 else 0)
+    r ^= 0xFFFF
+    return [r & 255, r >> 8]
+
+
+def usb_token(pid, addr, ep):
+    """A token: PID, 7 bits of address, 4 of endpoint, CRC5. Written from the definition in USB 2.0, 8.3.5."""
+    v = addr | ep << 7; r = 31
+    for i in range(11): r = (r << 1 & 31) ^ (5 if (r >> 4) ^ (v >> i & 1) else 0)
+    v |= sum((~r >> 4 - i & 1) << i for i in range(5)) << 11
+    return [pid, v & 255, v >> 8]
+
+
+class UsbWire:
+    """The far end of a USB cable, bit times in clocks (may be a fraction, to be off speed). Sends packets as the
+    specification draws them and decodes whatever is on the pair with its own clock, started by each edge.
+    `dp` is the line that idles high. While nobody drives, the resistors hold idle: it does that too, weakly."""
+    def __init__(self, dp, dm, bit, skew=0):
+        self.pins, self.bit, self.skew = (dp, dm), bit, skew
+        self.script, self.queue, self.packets, self.errors = None, [], [], []
+        self.prev, self.next, self.nrz, self.active, self.se0 = 1, None, [], False, 0
+        self.ends, self.starts = [], []                          # when each packet seen ended (idle again) and began
+
+    def send(self, *packets): self.queue += packets
+
+    def levels(self, packet):
+        """(level, or None for both low; length in bits)"""
+        bits, ones, lv = [0] * 7 + [1], 0, 1
+        for b in packet: bits += [b >> i & 1 for i in range(8)]
+        for b in bits:
+            lv = lv if b else 1 - lv; yield lv
+            ones = ones + 1 if b else 0
+            if ones == 6: lv = 1 - lv; ones = 0; yield lv
+        yield None; yield None; yield 1
+
+    def step(self, n, pads, drive):
+        d, m = (pads >> p & 1 for p in self.pins)
+        # ---- receive ----
+        if not d and not m: self.se0 += 1
+        else:
+            if self.se0 and d and self.active and self.se0 > self.bit: self.finish(n)
+            self.se0 = 0
+        if d != self.prev:
+            if not self.active and not d and m: self.active, self.nrz = True, []; self.level = 1; self.starts.append(n)
+            self.next = n + self.bit / 2
+        elif self.next is not None and n >= self.next:
+            self.next += self.bit
+            if self.active and (d or m): self.nrz.append(int(d == self.level)); self.level = d
+        self.prev = d
+        # ---- send ----
+        if self.script is None and self.queue and not self.active:
+            self.script, self.at, self.k = list(self.levels(self.queue.pop(0))), n, 0
+        if self.script is not None:
+            k = int((n - self.at) / self.bit)
+            if k >= len(self.script): self.script = None
+            else:
+                lv = self.script[k]
+                old = self.script[k - 1] if k and (n - self.at) - k * self.bit < self.skew else lv
+                drive(self.pins[0], lv or 0); drive(self.pins[1], 0 if old is None else 1 - old)
+
+    def finish(self, n):
+        self.active = False; self.ends.append(n)
+        bits, ones, out = self.nrz, 0, []
+        if 1 not in bits[:9] or bits[: bits.index(1)] != [0] * bits.index(1): self.errors.append("sync"); return
+        for b in bits[bits.index(1):]:
+            if ones == 6:
+                if b: self.errors.append("stuffing"); return
+                ones = 0; continue
+            out.append(b); ones = ones + 1 if b else 0
+        out = out[1:]
+        if len(out) % 8: self.errors.append(f"{len(out)} bits"); return
+        self.packets.append([sum(b << i for i, b in enumerate(out[j:j + 8])) for j in range(0, len(out), 8)])
+
+
+class HdlcNode:
+    """Flags, zero insertion and NRZI or plain levels, from ISO 13239. Sends frames given without their CRC."""
+    def __init__(self, pin, bit, frames=(), start=0, nrzi=True, listen=False):
+        self.pin, self.bit, self.nrzi, self.frames, self.bad = pin, bit, nrzi, [], 0
+        bits = [1] * 12
+        for f in frames:
+            bits += [0, 1, 1, 1, 1, 1, 1, 0]; ones = 0
+            for b in (b >> i & 1 for b in [*f, *crc_lsb(f, 0x8408)] for i in range(8)):
+                bits.append(b); ones = ones + 1 if b else 0
+                if ones == 5: bits.append(0); ones = 0
+            bits += [0, 1, 1, 1, 1, 1, 1, 0] + [1] * 20
+        lv, self.wave = 1, []
+        for b in bits: lv = (lv if b else 1 - lv) if nrzi else b; self.wave.append(lv)
+        self.start, self.listen = start, listen
+        self.prev = self.last = 1; self.next = None; self.bits = []
+
+    def step(self, n, pads, drive):
+        k = int((n - self.start) / self.bit) if n >= self.start else 0
+        if not self.listen: drive(self.pin, self.wave[k] if k < len(self.wave) else self.wave[-1])
+        d = pads >> self.pin & 1
+        if d != self.prev: self.next = n + self.bit / 2
+        elif self.next is not None and n >= self.next:
+            self.next += self.bit; self.bits.append(int(d == self.last) if self.nrzi else d); self.last = d
+        self.prev = d
+
+    def decode(self):
+        """All good frames in what was heard, without their CRC."""
+        s, out = "".join(map(str, self.bits)), []
+        for part in s.split("01111110"):
+            if "111111" in part or not part: continue
+            b = part.replace("111110", "11111")
+            if len(b) % 8 or len(b) < 24: continue
+            v = [int(b[i:i + 8][::-1], 2) for i in range(0, len(b), 8)]
+            if crc_lsb(v[:-2], 0x8408) == v[-2:]: out.append(v[:-2])
+        return out
+
+
+class UsbDevice(UsbWire):
+    """A device that answers on endpoint 0 the way chapter 8 and 9 of the USB 2.0 specification ask: it takes an address,
+    gives its device descriptor in 8-byte packets and says NAK `naks` times before each new answer."""
+    DESCRIPTOR = [18, 1, 0x10, 1, 0, 0, 0, 8, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1]
+
+    def __init__(self, dp, dm, bit, naks=0):
+        super().__init__(dp, dm, bit)
+        self.addr, self.fresh, self.naks, self.left = 0, None, naks, naks
+        self.token, self.data, self.toggle, self.seen, self.acked = None, [], 1, 0, 0
+        self.mine, self.at_, self.pending = 0, None, None
+
+    def step(self, n, pads, drive):
+        super().step(n, pads, drive)
+        if len(self.packets) > self.seen:
+            self.seen = len(self.packets)
+            if self.mine: self.mine -= 1                          # it hears itself too
+            else: self.heard(self.packets[-1], n)
+        if self.pending and n >= self.pending[0]:
+            self.mine += 1; self.send(self.pending[1]); self.pending = None
+
+    def answer(self, n, packet): self.pending = (n + 3 * self.bit, packet)
+
+    def heard(self, p, n):
+        if p[0] in (0x2D, 0x69, 0xE1):
+            self.token = p if p == usb_token(p[0], self.addr, 0) else None
+            if self.token and p[0] == 0x69:
+                if self.left: self.left -= 1; self.answer(n, [0x5A])
+                else:
+                    body = self.data[:8]
+                    self.answer(n, [0x4B if self.toggle else 0xC3, *body, *crc_lsb(body, 0xA001)])
+        elif self.token and p[0] in (0xC3, 0x4B) and self.token[0] != 0x69:
+            if crc_lsb(p[1:-2], 0xA001) != p[-2:]: self.errors.append("crc"); return
+            if self.token[0] == 0x2D: self.setup(p[1:-2])
+            self.answer(n, [0xD2]); self.token = None
+        elif p[0] == 0xD2 and self.token and self.token[0] == 0x69:
+            self.acked += 1; self.data = self.data[8:]; self.toggle ^= 1; self.left = self.naks
+            if self.fresh is not None: self.addr, self.fresh = self.fresh, None
+            self.token = None
+
+    def setup(self, s):
+        self.toggle, self.data, self.left = 1, [], self.naks
+        if s[1] == 6 and s[3] == 1: self.data = self.DESCRIPTOR[: s[6] | s[7] << 8]
+        elif s[1] == 5: self.fresh = s[2]

@@ -110,6 +110,14 @@ class Shared(unittest.TestCase):
         self.bad("ldi o 0\n ldi x 0\n.apart\n pull.A\n.together\n edge.A ck 1\n cmp o x\n bf e\n halt\n e: edge.A ck 0\n halt",
                  "only one party")
 
+    def test_frames(self):
+        self.ok("frame.A d +d2 pair nrzi msg\nw: chk d 1 +d1\nbf w\nset.A d 1\njmp w")       # everyone knows how the frame ended
+        self.ok("s: frame.A d +d2 pair msg\nldi o 1\nmov x sb\nset.A d 1\njmp s")
+        for bad in ("frame d +d2 pair", "frame.A d pair", "frame.A d +d1 pair", "frame.A d +d2", "frame.A d +d2 pair flag",
+                    "frame.A d +d2 flag msg quiet"):
+            with self.assertRaises(AsmError, msg=bad): assemble(LINES + bad + "\nw: jmp w")
+        self.assertEqual(assemble(LINES + "frame.B d +d3 pair quiet nrzi msg nb to\nw: jmp w")[0][0], 0x05FF)
+
     def test_nonblocking_pull_tells_only_its_party(self):
         self.bad("s: edge.A ck 1\n pull.A nb\n bf s\n edge.A ck 0\n jmp s", "only one party")
 
