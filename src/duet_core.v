@@ -1,0 +1,174 @@
+/*
+ * Duet: four-thread barrel core, shared program memory, FIFOs, pin merge.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+`default_nettype none
+
+module duet_core (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        hsck, hcs_n, hmosi,
+    output wire        hmiso,
+    output wire        irq,
+    input  wire [7:0]  bidir_in,       // lines 0-7
+    output reg  [7:0]  bidir_out,
+    output reg  [7:0]  bidir_oe,
+    output reg  [2:0]  aux_out,        // lines 8-10
+    input  wire [4:0]  aux_in,         // lines 11-15
+    output wire [2:0]  dbg
+);
+  // ---- time ------------------------------------------------------------------
+  reg [15:0] now, nowl;
+  always @(posedge clk)
+    if (!rst_n) begin now <= 16'd3; nowl <= 16'd0; end
+    else        begin now <= now + 16'd1; nowl <= nowl + 16'd1; end
+
+  // ---- lines -------------------------------------------------------------------
+  reg [15:0] s1, s2;
+  always @(posedge clk)
+    if (!rst_n) begin s1 <= 0; s2 <= 0; end
+    else begin s1 <= {aux_in, aux_out, bidir_in}; s2 <= s1; end
+
+  // ---- barrel: fetch, memory, execute ------------------------------------------
+  reg  [1:0]  slot;
+  always @(posedge clk) if (!rst_n) slot <= 0; else slot <= slot + 2'd1;
+  wire [1:0]  xslot = slot - 2'd2;
+
+  wire [3:0]  running;
+  wire [39:0] pcs;
+  wire [9:0]  fetch_pc = pcs[slot*10 +: 10];
+
+  wire        h_req, h_we;
+  wire [9:0]  h_addr;
+  wire [15:0] h_wd, mem_q;
+  // The host only gets the slots of stopped threads: loading never disturbs a running one.
+  wire        h_ack = h_req && !running[slot];
+  reg         h_rv;
+  always @(posedge clk) if (!rst_n) h_rv <= 0; else h_rv <= h_ack && !h_we;
+
+  duet_mem mem (
+      .clk (clk), .en (h_ack || running[slot]), .we (h_ack && h_we),
+      .addr(h_ack ? h_addr : fetch_pc), .d(h_wd), .q(mem_q));
+
+  reg [15:0] ir; reg [1:0] live;
+  always @(posedge clk)
+    if (!rst_n) begin ir <= 0; live <= 0; end
+    else begin ir <= mem_q; live <= {live[0], running[slot]}; end
+
+  // ---- shared ALU ------------------------------------------------------------------
+  wire [63:0] rds, rss; wire [3:0] bits;
+  wire [15:0] a = rds[xslot*16 +: 16];
+  wire [15:0] s = rss[xslot*16 +: 16];
+  wire        bt = bits[xslot];
+  reg  [15:0] y;
+  always @* case (ir[9:7])
+    3'd0: y = s;
+    3'd1: y = a + s;
+    3'd2: y = a - s;
+    3'd3: y = a & s;
+    3'd4: y = a ^ s;
+    3'd7: y = ir[0] ? ({1'b0, a[15:1]} ^ ((a[0]  ^ bt) ? s : 16'd0))
+                    : ({a[14:0], 1'b0} ^ ((a[15] ^ bt) ? s : 16'd0));
+    default: y = a;
+  endcase
+  wire alu_f = (ir[9:7] == 3'd5) ? (a[7:0] != s[7:0]) : (a != s);
+
+  // ---- host port ---------------------------------------------------------------------
+  wire [1:0]  tid; wire [2:0] cfg_addr; wire cfg_we, tx_we, clr_we, rx_pop; wire [15:0] wd;
+  wire [63:0] cfg_rds, rx_rds, st_rds;
+  duet_host host (
+      .clk(clk), .rst_n(rst_n), .hsck(hsck), .hcs_n(hcs_n), .hmosi(hmosi), .hmiso(hmiso),
+      .mem_req(h_req), .mem_we(h_we), .mem_addr(h_addr), .mem_wd(h_wd),
+      .mem_ack(h_ack), .mem_rv(h_rv), .mem_rd(mem_q),
+      .tid(tid), .cfg_addr(cfg_addr), .cfg_we(cfg_we), .tx_we(tx_we), .clr_we(clr_we),
+      .rx_pop(rx_pop), .wd(wd),
+      .cfg_rd(cfg_rds[tid*16 +: 16]), .rx_rd(rx_rds[tid*16 +: 16]), .st_rd(st_rds[tid*16 +: 16]));
+
+  // ---- threads -------------------------------------------------------------------------
+  wire [15:0] oe_f, val_f; wire [63:0] maps; wire [3:0] attn;
+  genvar i;
+  generate for (i = 0; i < 4; i = i + 1) begin : th
+    wire txf_full, txv, txpop, rxfull, rxpush, rxv; wire [9:0] txq; wire [8:0] rxd, rxq;
+    wire [2:0] txn; wire [3:0] rxn; wire [7:0] fl;
+    wire sel = (tid == i);
+    duet_thread u (
+        .clk(clk), .rst_n(rst_n), .now(now), .nowl(nowl), .lines(s2),
+        .x_en(live[1] && xslot == i), .ir(ir), .pc(pcs[i*10 +: 10]), .running(running[i]),
+        .rd_val(rds[i*16 +: 16]), .rs_val(rss[i*16 +: 16]), .bit_o(bits[i]),
+        .alu_y(y), .alu_f(alu_f),
+        .cfg_we(cfg_we && sel), .cfg_addr(cfg_addr), .cfg_wd(wd), .cfg_rd(cfg_rds[i*16 +: 16]),
+        .clr_flags(clr_we && sel),
+        .tx_valid(txv), .tx_data(txq), .tx_pop(txpop),
+        .rx_full(rxfull), .rx_push(rxpush), .rx_data(rxd),
+        .drv_oe(oe_f[i*4 +: 4]), .drv_val(val_f[i*4 +: 4]), .map(maps[i*16 +: 16]), .flags(fl));
+    duet_fifo #(.W(10)) txf (.clk(clk), .rst_n(rst_n), .push(tx_we && sel), .d(wd[9:0]),
+        .pop(txpop), .q(txq), .valid(txv), .full(txf_full), .level(txn));
+    // a monitor hears both parties, so the receive side is deeper
+    duet_fifo #(.W(9), .AW(3)) rxf (.clk(clk), .rst_n(rst_n), .push(rxpush), .d(rxd),
+        .pop(rx_pop && sel), .q(rxq), .valid(rxv), .full(rxfull), .level(rxn));
+    assign rx_rds[i*16 +: 16] = {rxv, 6'd0, rxv ? rxq : 9'd0};
+    assign st_rds[i*16 +: 16] = {1'b0, txn, rxn, fl};
+    assign attn[i] = rxv || fl[5];
+  end endgenerate
+  assign irq = |attn;
+  assign dbg = {running[3], running[1], running[0]};
+
+  // ---- pin merge: any driven 0 wins, then any driven 1, else released --------------------
+  // Drives are already registered in the threads; this is one level of logic to the pads.
+  integer j, l;
+  reg [15:0] lo, hi;
+  always @* begin
+    lo = 16'd0; hi = 16'd0;
+    for (j = 0; j < 4; j = j + 1)
+      for (l = 0; l < 4; l = l + 1)
+        if (oe_f[j*4 + l]) begin
+          if (val_f[j*4 + l]) hi[maps[(j*4 + l)*4 +: 4]] = 1'b1;
+          else                lo[maps[(j*4 + l)*4 +: 4]] = 1'b1;
+        end
+    bidir_oe  = lo[7:0] | hi[7:0];
+    bidir_out = ~lo[7:0] & hi[7:0];
+    aux_out   = ~lo[10:8] & hi[10:8];
+  end
+  wire _unused = &{lo[15:11], hi[15:11], 1'b0};
+endmodule
+
+// Small FIFO, 2**AW entries.
+module duet_fifo #(parameter W = 8, parameter AW = 2) (
+    input  wire clk, input wire rst_n,
+    input  wire push, input wire [W-1:0] d,
+    input  wire pop, output wire [W-1:0] q, output wire valid, output wire full,
+    output reg  [AW:0] level
+);
+  reg [W-1:0] m [0:(1<<AW)-1];
+  reg [AW-1:0] wp, rp;
+  assign valid = level != 0;
+  assign full  = level[AW];
+  assign q = m[rp];
+  wire do_push = push && !full, do_pop = pop && valid;
+  always @(posedge clk) if (do_push) m[wp] <= d;
+  always @(posedge clk)
+    if (!rst_n) begin wp <= 0; rp <= 0; level <= 0; end
+    else begin
+      if (do_push) wp <= wp + 1'b1;
+      if (do_pop)  rp <= rp + 1'b1;
+      level <= level + {{AW{1'b0}}, do_push} - {{AW{1'b0}}, do_pop};
+    end
+endmodule
+
+// Program memory: 1024 x 16, one port. IHP macro for silicon, registers-of-reg for simulation.
+module duet_mem (
+    input  wire clk, input wire en, input wire we,
+    input  wire [9:0] addr, input wire [15:0] d, output wire [15:0] q
+);
+`ifdef DUET_SRAM_MACRO
+  RM_IHPSG13_1P_1024x16_c2_bm_bist sram (
+      .A_CLK(clk), .A_MEN(en), .A_WEN(we), .A_REN(~we), .A_ADDR(addr), .A_DIN(d),
+      .A_DLY(1'b1), .A_DOUT(q), .A_BM(16'hFFFF),
+      .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0), .A_BIST_WEN(1'b0),
+      .A_BIST_REN(1'b0), .A_BIST_ADDR(10'd0), .A_BIST_DIN(16'd0), .A_BIST_BM(16'd0));
+`else
+  reg [15:0] m [0:1023]; reg [15:0] r;
+  always @(posedge clk) if (en) begin if (we) m[addr] <= d; else r <= m[addr]; end
+  assign q = r;
+`endif
+endmodule

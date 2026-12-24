@@ -1,0 +1,94 @@
+; I2C, 7-bit addresses, clock stretching, repeated START.
+; A is the controller, B the target. K holds the target's address << 1.
+; d1 = quarter period, d2 = half period, d3 = data setup when stretching
+; Both lines are open drain (set od = 0b0011).
+.line scl 0
+.line sda 1
+
+idle:   clr
+        pull.A
+        anc.A
+        edge.A  sda 0 +d2       ; START
+        edge.A  scl 0 +d2
+addr:   ldi     c 8
+abit:   put.A   sda +d1
+        edge.A  scl 1 +d1 wired ; wired: wait until the line really is high
+        get.A   sda
+        edge.A  scl 0 +d2
+        djnz    abit
+        ldi     y 0xfe
+        mov.B   x sa
+        and.B   x y
+        cmpb.B  x k
+        quit.B                  ; not my address: carry on as a silent observer
+        push.A
+        set.A   sda 1
+        set.B   sda 0           ; ACK
+        edge.A  scl 1 +d2 wired
+        get.B   sda
+        edge.A  scl 0 +d2
+        b1      nack
+        bsa1    read
+
+; ---- A writes ----
+        set.B   sda 1
+wnext:  pull.A                  ; after the last byte this yields the STOP or
+        ldi     c 8             ; repeated-START level instead of data
+wbit:   put.A   sda +d1
+        edge.A  scl 1 +d1 wired
+        get.A   sda
+        offer.A scl=0 sda~      ; A chooses: a data bit, or START/STOP
+        bf      cond
+        edge.A  scl 0 +d2
+        djnz    wbit
+        push.A
+        set.A   sda 1
+        set.B   sda 0           ; ACK
+        edge.A  scl 1 +d2 wired
+        get.B   sda
+        edge.A  scl 0 +d2
+        set.B   sda 1
+        b1      nack
+        jmp     wnext
+
+; ---- B sends, A acknowledges all but the last ----
+read:   set.B   scl 0           ; stretch until there is data
+        pull.A
+        pull.B
+        anc
+        ldi     c 8
+        put.B   sda
+        set.B   scl 1 +d3
+        jmp     rclk
+rbit:   put.B   sda
+rclk:   edge.A  scl 1 +d2 wired
+        get.B   sda
+        edge.A  scl 0 +d2
+        djnz    rbit
+        push.B
+        set.B   sda 1
+        put.A   sda last        ; NACK the last byte
+        edge.A  scl 1 +d2 wired
+        get.A   sda
+        edge.A  scl 0 +d2
+        b1      wnext
+        set.A   sda 1
+        jmp     read
+
+; ---- nobody answered: A drops the rest of the message ----
+nack:   fault.A
+        bnotA   wnext
+drop:   blast   wnext
+        pull.A
+        jmp     drop
+
+; ---- the line changed while the clock was high ----
+cond:   b1      again           ; it was high, so it fell: repeated START
+        edge.A  sda 1 +d2       ; it was low, so it rose: STOP
+        jmp     idle
+again:  edge.A  sda 0 +d2
+        clr
+        pull.A
+        anc.A
+        edge.A  scl 0 +d2
+        jmp     addr

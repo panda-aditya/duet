@@ -1,0 +1,20 @@
+; UART 8N1. A talks, B listens.
+; d1 = half a bit, d2 = the other half (d1 + d2 = one bit)
+.line tx 0
+
+        set.A   tx 1            ; idle level
+frame:  clr
+        pull.A                  ; the talker waits for a byte
+        anc.A
+        edge.A  tx 0 +d2        ; start bit: the listener takes its time from here
+        chk     tx 0 +d1        ; middle of the start bit
+        ldi     c 8
+bit:    put.A   tx +d2 lsb      ; bit boundary
+        get.A   tx +d1 lsb      ; middle of the bit
+        djnz    bit
+        set.A   tx 1 +d2        ; stop bit
+        chk     tx 1 +d1
+        push.A  hi              ; everyone but A receives the byte
+        bnf     frame
+        fault                   ; framing error
+        jmp     frame
