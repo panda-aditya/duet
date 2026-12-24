@@ -1131,3 +1131,101 @@ async def dali_broken_frame(dut):
     assert await b.recv(0, 2, 400) == [(0, 0x42), (0, 0x17)]
     s = (await b.read(STATUS, 1, 0))[0]
     assert s & FAULT and not s & (LATE | OVF)
+
+
+# ---- understudies: a thread that has only listened takes over in the middle of a message ----------------------
+
+async def target_dies(b, dies):
+    """Power is lost `dies` clocks after the first START. One message to 0x42, one more, one to nobody."""
+    whole = [0x84, 0x10, 1, 2, 3, 4, 5, 0x84, 0x20, 9]
+    start = b.n + 1500
+    real = I2cTarget(0, 1, 0x42); mortal = Mortal(real, start + dies)
+    c = I2cController(0, 1, 45, [(0x84, whole[1:7]), (0x84, whole[8:]), (0x66, [7])], start)
+    b.devices[:] = [mortal, c]
+    await b.run(0, B, [0, 1], I2C_D, k=0x84, od=3)
+    got = []
+    while not c.done:
+        got += [w & 255 for w in await b.read(RX, 4, 0) if w >> 15]
+    await b.clocks(300); got += [w & 255 for w in await b.read(RX, 4, 0) if w >> 15]
+    if mortal.pulling:                                            # nobody can hide this one, but the next message works
+        assert c.acks[-4:] == [1, 1, 1, 0], (dies, c.acks)
+        await b.read(STATUS, 1, 0); await b.write(STATUS, [0], 0)
+        return False
+    assert c.acks == [1] * 10 + [0], (dies, c.acks)
+    kept = [x for x in real.log if isinstance(x, int)]
+    first = len(whole) - len(got)
+    assert got == whole[first:], (dies, got)                      # no gap in what the understudy has
+    assert [x for x in whole[2:first] if x < 6] == kept, (dies, kept, got)      # nor between the two
+    await b.clean(0)
+    return True
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def understudy_for_a_target_early(dut):
+    b = await bench(dut); await b.load("i2c_understudy_b")
+    seamless = [await target_dies(b, d) for d in range(200, 6000, 531)]
+    assert seamless.count(True) >= 8, seamless
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def understudy_for_a_target_late(dut):
+    b = await bench(dut); await b.load("i2c_understudy_b")
+    seamless = [await target_dies(b, d) for d in range(6100, 11900, 531)]
+    assert seamless.count(True) >= 8, seamless
+
+
+class LastEdge:
+    """The last edge on this line up to clock `until`: when, and to which level."""
+    def __init__(self, pin, until): self.pin, self.until, self.level, self.at = pin, until, 1, 0
+
+    def step(self, n, pads, drive):
+        v = pads >> self.pin & 1
+        if v != self.level and n <= self.until: self.level, self.at = v, n
+
+
+async def controller_dies(b, dies, understudy, rnd, message):
+    """A controller dies during a message. Can another one use the bus afterwards? The understudy may be LATE only if
+    the controller died so soon after an edge of the clock, 40 clocks after it fell or 16 after it rose, that what
+    follows comes faster than I2C allows."""
+    real = I2cTarget(0, 1, 0x42); real.mem = [rnd.choice((0, 0xA5, 0xFF, 0x10)) for _ in range(256)]
+    start = b.n + 1500
+    edge = LastEdge(0, start + dies)
+    b.devices[:] = [real, Mortal(I2cController(0, 1, 45, [message], start), start + dies), edge]
+    await b.run(0, A if understudy else MONITOR, [0, 1], (40, 80, 2000), k=0x84, od=3)
+    await b.clocks(1500 + dies + 2000 + 2600)
+    stuck = int(b.dut.pads.value) & 3 != 3
+    if understudy:
+        late = (await b.read(STATUS, 1, 0))[0] & LATE
+        assert not late or start + dies - edge.at < (16 if edge.level else 40), (dies, start + dies - edge.at)
+        await b.write(STATUS, [0], 0)
+    before = len(real.log); other = I2cController(0, 1, 45, [(0x84, [0x10, 0xAB])], b.n + 100); b.devices[:] = [real, other]
+    while not other.done: await b.clocks(100)
+    await b.clocks(200)
+    return stuck, other.acks == [1, 1, 1] and real.log[before:] == ["S", 0xAB, "P"]
+
+
+I2C_READ, I2C_WRITE = (0x85, 4), (0x84, [0x20, 0, 0x5A, 0])
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def understudy_for_a_reading_controller(dut):
+    b = await bench(dut); await b.load("i2c_understudy_a"); rnd = random.Random(3)
+    for d in [*range(150, 8600, 397), *range(5308, 5316)]:
+        assert await controller_dies(b, d, True, rnd, I2C_READ) == (False, True), d
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def understudy_for_a_writing_controller(dut):
+    b = await bench(dut); await b.load("i2c_understudy_a"); rnd = random.Random(4)
+    for d in [*range(150, 8600, 797), 1650, 1690, 3270, 3310, 4890, 4930]:       # the last six: in an acknowledge
+        assert await controller_dies(b, d, True, rnd, I2C_WRITE) == (False, True), d
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def a_dead_controller_blocks_the_bus(dut):
+    """Without the understudy, so that the two tests above mean something."""
+    b = await bench(dut); await b.load("i2c_understudy_a"); rnd = random.Random(3)
+    ends = [await controller_dies(b, d, False, rnd, I2C_READ) for d in range(150, 8600, 397)]
+    acks = [await controller_dies(b, d, False, rnd, I2C_WRITE) for d in (1690, 3310, 4930)]
+    dut._log.info(f"next message lost: {sum(not ok for _, ok in ends)} of {len(ends)} reads, {sum(not ok for _, ok in acks)} of 3 acknowledges")
+    assert sum(not ok for _, ok in ends) >= 6 and not any(ok for _, ok in acks)

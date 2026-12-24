@@ -36,6 +36,9 @@
   },
   "//": "The library allows edges of 2.5 ns, too slow for a period of 16.6 ns.",
   "MAX_TRANSITION_CONSTRAINT": 1.0,
+  "//": "Repair again once the routes are known: without these two the slow corner misses 60 MHz by 1 ns.",
+  "RUN_POST_GRT_DESIGN_REPAIR": true,
+  "RUN_POST_GRT_RESIZER_TIMING": true,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
