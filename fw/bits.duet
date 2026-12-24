@@ -1,0 +1,27 @@
+; Clocked words of any length from 1 to 8 bits, MSB first, both ways, with a select line: shift
+; registers, DACs, sensors and the like, where SPI's whole bytes don't fit.
+; Host sets k = bits per word, d1 = half a clock period, d2 = select to first bit (at least 16 clocks).
+; Transmit words are left-aligned in their byte. Received ones are right-aligned.
+.line sck  0
+.line mosi 1
+.line miso 2
+.line cs   3
+
+        set.A   cs 1
+        set.A   sck 0
+idle:   ldi     sa 0
+        ldi     sb 0
+        mov     c k
+        pull.A
+        anc.A
+        edge.A  cs 0 +d1        ; select
+        pull.B  nb
+        set.A   sck 0 +d2       ; both parties get ready
+        burst.A sck mosi miso +d1
+        push.A
+        push.B
+        anc.A
+        edge.A  cs 1 +d1
+        rel.B   miso
+        clr
+        jmp     idle

@@ -161,8 +161,9 @@ def check_shared(words, origin=0):
         need = {"bf": "f", "bnf": "f", "b1": "b", "b0": "b", "djnz": "c", "bsa1": "sa0", "bsa0": "sa0"}
         return name in ("blast", "bnlast", "bA", "bnotA") or need.get(name) in priv
 
-    # Unknown at the start: whatever the last program or the host left there. F is cleared.
-    state, extra, bad = {0: set(REG) - {"t"} | {"b", "sa0"}}, {}, {}
+    # Unknown at the start: whatever the last program left there. F is cleared. The host gives every
+    # party the same offsets, and the same k if the program uses it for more than one party's business.
+    state, extra, bad = {0: set(REG) - {"t", "k"} | {"b", "sa0"}}, {}, {}
     todo = [0] if n else []
     while todo:
         i = todo.pop()
