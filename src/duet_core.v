@@ -15,6 +15,18 @@ module duet_core (
     output reg  [7:0]  bidir_oe,
     output reg  [2:0]  aux_out,        // lines 8-10
     input  wire [4:0]  aux_in,         // lines 11-15
+`ifdef FORMAL
+    // formal/isolation.sv replaces the host port and the memory with free inputs
+    input  wire        f_hreq, f_hwe, f_cfg, f_tx, f_clr, f_pop,
+    input  wire [1:0]  f_tid,
+    input  wire [2:0]  f_ca,
+    input  wire [15:0] f_wd, f_memq,
+    output wire [`DUET_F_THREAD-1:0] f_th0,
+    output wire [128:0] f_fifo0,
+    output wire [67:0] f_shared,        // clocks, slot counter, inputs as the threads see them
+    output wire [17:0] f_exec0,         // what thread 0 executes this cycle
+    output wire [11:0] f_fetch,         // {en, write, address}
+`endif
     output wire [2:0]  dbg
 );
   // ---- time ------------------------------------------------------------------
@@ -46,9 +58,14 @@ module duet_core (
   reg         h_rv;
   always @(posedge clk) if (!rst_n) h_rv <= 0; else h_rv <= h_ack && !h_we;
 
+`ifdef FORMAL
+  assign mem_q = f_memq;
+  assign f_fetch = {h_ack || running[slot], h_ack && h_we, h_ack ? h_addr : fetch_pc};
+`else
   duet_mem mem (
       .clk (clk), .en (h_ack || running[slot]), .we (h_ack && h_we),
       .addr(h_ack ? h_addr : fetch_pc), .d(h_wd), .q(mem_q));
+`endif
 
   reg [15:0] ir; reg [1:0] live;
   always @(posedge clk)
@@ -76,6 +93,13 @@ module duet_core (
   // ---- host port ---------------------------------------------------------------------
   wire [1:0]  tid; wire [2:0] cfg_addr; wire cfg_we, tx_we, clr_we, rx_pop; wire [15:0] wd;
   wire [63:0] cfg_rds, rx_rds, st_rds;
+`ifdef FORMAL
+  assign {h_req, h_we, h_addr, h_wd} = {f_hreq, f_hwe, f_wd[9:0], f_wd};
+  assign {tid, cfg_addr, cfg_we, tx_we, clr_we, rx_pop, wd} = {f_tid, f_ca, f_cfg, f_tx, f_clr, f_pop, f_wd};
+  assign f_shared = {now, nowl, slot, s1, s2, live[1] && slot == 2'd2, live[0] && slot == 2'd1};
+  assign f_exec0  = {live[1] && slot == 2'd2, running[0], ir};
+  assign hmiso = 1'b0;
+`else
   duet_host host (
       .clk(clk), .rst_n(rst_n), .hsck(hsck), .hcs_n(hcs_n), .hmosi(hmosi), .hmiso(hmiso),
       .mem_req(h_req), .mem_we(h_we), .mem_addr(h_addr), .mem_wd(h_wd),
@@ -83,6 +107,7 @@ module duet_core (
       .tid(tid), .cfg_addr(cfg_addr), .cfg_we(cfg_we), .tx_we(tx_we), .clr_we(clr_we),
       .rx_pop(rx_pop), .wd(wd),
       .cfg_rd(cfg_rds[tid*16 +: 16]), .rx_rd(rx_rds[tid*16 +: 16]), .st_rd(st_rds[tid*16 +: 16]));
+`endif
 
   // ---- threads -------------------------------------------------------------------------
   wire [15:0] oe_f, val_f; wire [63:0] maps; wire [3:0] attn;
@@ -91,7 +116,13 @@ module duet_core (
     wire txf_full, txv, txpop, rxfull, rxpush, rxv; wire [9:0] txq; wire [8:0] rxd, rxq;
     wire [2:0] txn; wire [3:0] rxn; wire [7:0] fl;
     wire sel = (tid == i);
+`ifdef FORMAL
+    wire [`DUET_F_THREAD-1:0] fst; wire [46:0] ftx; wire [81:0] frx;
+`endif
     duet_thread u (
+`ifdef FORMAL
+        .f_state(fst),
+`endif
         .clk(clk), .rst_n(rst_n), .now(now), .nowl(nowl), .lines(s2),
         .x_en(live[1] && xslot == i), .ir(ir), .pc(pcs[i*10 +: 10]), .running(running[i]),
         .rd_val(rds[i*16 +: 16]), .rs_val(rss[i*16 +: 16]), .bit_o(bits[i]),
@@ -101,15 +132,27 @@ module duet_core (
         .tx_valid(txv), .tx_data(txq), .tx_pop(txpop),
         .rx_full(rxfull), .rx_push(rxpush), .rx_data(rxd),
         .drv_oe(oe_f[i*4 +: 4]), .drv_val(val_f[i*4 +: 4]), .map(maps[i*16 +: 16]), .flags(fl));
-    duet_fifo #(.W(10)) txf (.clk(clk), .rst_n(rst_n), .push(tx_we && sel), .d(wd[9:0]),
+    duet_fifo #(.W(10)) txf (
+`ifdef FORMAL
+        .f_state(ftx),
+`endif
+        .clk(clk), .rst_n(rst_n), .push(tx_we && sel), .d(wd[9:0]),
         .pop(txpop), .q(txq), .valid(txv), .full(txf_full), .level(txn));
     // a monitor hears both parties, so the receive side is deeper
-    duet_fifo #(.W(9), .AW(3)) rxf (.clk(clk), .rst_n(rst_n), .push(rxpush), .d(rxd),
+    duet_fifo #(.W(9), .AW(3)) rxf (
+`ifdef FORMAL
+        .f_state(frx),
+`endif
+        .clk(clk), .rst_n(rst_n), .push(rxpush), .d(rxd),
         .pop(rx_pop && sel), .q(rxq), .valid(rxv), .full(rxfull), .level(rxn));
     assign rx_rds[i*16 +: 16] = {rxv, 6'd0, rxv ? rxq : 9'd0};
     assign st_rds[i*16 +: 16] = {1'b0, txn, rxn, fl};
     assign attn[i] = rxv || fl[5];
   end endgenerate
+`ifdef FORMAL
+  assign f_th0    = th[0].fst;
+  assign f_fifo0  = {th[0].ftx, th[0].frx};
+`endif
   assign irq = |attn;
   assign dbg = {running[3], running[1], running[0]};
 
@@ -137,10 +180,22 @@ module duet_fifo #(parameter W = 8, parameter AW = 2) (
     input  wire clk, input wire rst_n,
     input  wire push, input wire [W-1:0] d,
     input  wire pop, output wire [W-1:0] q, output wire valid, output wire full,
+`ifdef FORMAL
+    output wire [(W<<AW)+3*AW:0] f_state,
+`endif
     output reg  [AW:0] level
 );
   reg [W-1:0] m [0:(1<<AW)-1];
   reg [AW-1:0] wp, rp;
+`ifdef FORMAL
+  // pointers, and the entries in use (the others hold whatever the flops powered up with)
+  genvar e;
+  generate for (e = 0; e < (1<<AW); e = e + 1) begin : ent
+    wire [AW-1:0] pos = e[AW-1:0] - rp;
+    assign f_state[e*W +: W] = ({1'b0, pos} < level) ? m[e] : {W{1'b0}};
+  end endgenerate
+  assign f_state[(W<<AW)+3*AW : (W<<AW)] = {wp, rp, level};
+`endif
   assign valid = level != 0;
   assign full  = level[AW];
   assign q = m[rp];
