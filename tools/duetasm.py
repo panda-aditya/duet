@@ -26,8 +26,8 @@ class AsmError(Exception):
     pass
 
 
-def assemble(text, origin=0, defs=None):
-    """Return (words, labels, listing)."""
+def assemble(text, origin=0, defs=None, shared=True):
+    """Return (words, labels, listing). shared=False skips check_shared."""
     lines, labels, prog, given = {}, {}, [], dict(defs or {})
     sub = dict(given)
     for no, raw in enumerate(text.splitlines(), 1):
@@ -63,7 +63,140 @@ def assemble(text, origin=0, defs=None):
         words.append(w)
     if origin + len(words) > 1024:
         raise AsmError("program does not fit in 1024 words")
+    if shared:
+        for i, why in check_shared(words, origin):
+            raise AsmError(f"line {prog[i][0]}: {prog[i][2]!r}: {why}")
     return words, labels, listing
+
+
+def check_shared(words, origin=0):
+    """Can the parties disagree about where they are in the program? Return [(index, reason)].
+
+    Each value is shared (every party has the same one) or private. Three rules:
+    1. A branch on a private value may send parties different ways, so all its paths must meet
+       again before the next shared step: a timed instruction or a halt.
+    2. A burst needs a shared bit count in c.
+    3. After anc, T is private until the next edge, so nothing may be sampled in between.
+    """
+    n, R = len(words), {i: r for r, i in REG.items()}
+
+    def dec(i):
+        w = words[i]
+        return w >> 12, w >> 10 & 3, w >> 6 & 3
+
+    def succ(i):
+        w, op = words[i], words[i] >> 12
+        if op == 0 and w >> 4 & 15 == CTL["halt"]:
+            return []
+        to = (w & 1023) - origin
+        out = [i + 1] if op < 12 else [to] if w >> 10 & 15 == BR["jmp"] else [i + 1, to]
+        return [j for j in out if 0 <= j < n]
+
+    def step(i):                              # does this instruction take part in the shared timeline?
+        op, _, dt = dec(i)
+        return op in (1, 4, 5, 6, 8, 11) or (op in (2, 3) and dt != 0) or (
+            op == 0 and words[i] >> 4 & 15 == CTL["halt"])
+
+    def after(i, priv):                       # the private values once instruction i is done
+        w, (op, who, _) = words[i], dec(i)
+        q, one = set(priv), who != PARTY["all"]
+        if op == 0 and w >> 4 & 15 == CTL["anc"]:
+            q.add("t")
+        elif op == 1:
+            q.discard("t")
+            if w >> 2 & 3:
+                q.discard("f")
+        elif op == 4:
+            q.discard("b")                    # one shared bit does not make the rest of a word shared
+            if who == PARTY["A"]:             # sa0 is bit 0 of sa, all that bsa1 and bsa0 look at
+                (q.add if w >> 5 & 1 and "sa" in priv else q.discard)("sa0")
+        elif op in (5, 6):
+            q.discard("f")
+        elif op == 8:
+            q -= {"f", "sa", "sb", "b", "sa0"}
+        elif op == 11:
+            q.discard("b")
+            (q.add if w & 1 and "sa" in priv else q.discard)("sa0")
+        elif op == 7 and not w >> 9 & 1:
+            q.add("o")
+        elif op == 9:
+            fn, rd, rs = w >> 7 & 7, R[w >> 4 & 7], R[w >> 1 & 7]
+            dep = {rs} | (set() if fn == ALU["mov"] else {rd}) | ({"b"} if fn == ALU["crc"] else set())
+            dst = "f" if fn in (ALU["cmp"], ALU["cmpb"]) else rd
+            for d in {dst} | ({"sa0"} if dst == "sa" else set()):
+                (q.add if one or dep & priv else q.discard)(d)
+        elif op == 10:
+            rd = R[w >> 9 & 7]
+            if not w >> 8 & 1:
+                q -= {rd} | ({"sa0"} if rd == "sa" else set())
+        elif op == 3 and not w >> 3 & 3:
+            q.add("o")
+        return q
+
+    def writes(i):
+        w, op = words[i], words[i] >> 12
+        if op == 9 and w >> 7 & 7 in (ALU["cmp"], ALU["cmpb"]):
+            return {"f"}
+        if op in (9, 10):
+            rd = R[(w >> 4 if op == 9 else w >> 9) & 7]
+            return {rd, "sa0"} if rd == "sa" else {rd}
+        return {"c"} if op >= 12 and w >> 10 & 15 == BR["djnz"] else set()
+
+    def reach(starts, stop=None):             # untimed walk: (nodes passed, shared steps met)
+        seen, met, todo = set(), set(), [s for s in starts if s != stop]
+        while todo:
+            i = todo.pop()
+            if i in seen or i in met:
+                continue
+            if step(i):
+                met.add(i)
+            else:
+                seen.add(i)
+                todo += [j for j in succ(i) if j != stop]
+        return seen, met
+
+    def private(i, priv):
+        w = words[i]
+        name = {v: k for k, v in BR.items()}.get(w >> 10 & 15)
+        need = {"bf": "f", "bnf": "f", "b1": "b", "b0": "b", "djnz": "c", "bsa1": "sa0", "bsa0": "sa0"}
+        return name in ("blast", "bnlast", "bA", "bnotA") or need.get(name) in priv
+
+    # Unknown at the start: whatever the last program or the host left there. F is cleared.
+    state, extra, bad = {0: set(REG) - {"t"} | {"b", "sa0"}}, {}, {}
+    todo = [0] if n else []
+    while todo:
+        i = todo.pop()
+        priv = state[i] | extra.get(i, set())
+        op = words[i] >> 12
+        if op == 11 and "c" in priv:
+            bad[i] = "the bit count in c is private to one party"
+        if op in (4, 5, 8, 11) and "t" in priv:
+            bad[i] = "samples at a T that is private since anc: an edge must come first"
+        if op >= 12 and private(i, priv):
+            _, met = reach(succ(i))
+            if len(met) > 1:
+                where = ", ".join(f"{origin + m:#05x}" for m in sorted(met))
+                bad[i] = f"tests something only one party knows, but leads to different shared steps ({where})"
+            elif met:
+                # the first instruction that every path passes: from there on all run the same code
+                end, seq, todo2 = min(met), [], list(succ(i))
+                while todo2:
+                    j = todo2.pop(0)
+                    if j not in seq:
+                        seq.append(j)
+                        todo2 += [] if step(j) else succ(j)
+                join = next(j for j in seq if j == end or end not in reach(succ(i), j)[1])
+                lost = set().union(*(writes(j) for j in reach(succ(i), join)[0]))
+                if not lost <= extra.get(join, set()):
+                    extra[join] = extra.get(join, set()) | lost
+                    if join in state:
+                        todo.append(join)
+        out = after(i, priv)
+        for j in succ(i):
+            if j not in state or not out <= state[j]:
+                state[j] = state.get(j, set()) | out
+                todo.append(j)
+    return sorted(bad.items())
 
 
 def _bit(s):

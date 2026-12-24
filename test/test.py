@@ -213,6 +213,34 @@ async def i2c_nack(dut):
 
 
 @cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_slow_host(dut):
+    """The host takes its time over every byte. The clock is held low meanwhile, so nothing is late."""
+    b = await bench(dut); await b.load("i2c")
+    dev = I2cTarget(0, 1, 0x50); b.devices.append(dev)
+    await b.run(0, A, [0, 1], I2C_D, od=3)
+    for w in message([0xA0, 0x10, 0xDE, 0xAD]) + message([0xA1, 0, 0]):
+        await b.write(TX, [w], 0); await b.clocks(4000)
+    assert dev.log == ["S", 0xDE, 0xAD, "P", "S", "P"], dev.log
+    assert len(await b.recv(0, 2)) == 2
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def i2c_target(dut):
+    """A reference controller writes, reads after a repeated START, and calls an absent address."""
+    b = await bench(dut); await b.load("i2c")
+    await b.run(0, B, [0, 1], I2C_D, k=0x50 << 1, od=3)
+    await b.write(TX, [0x3C, 0x81, 0xF7], 0)
+    dev = I2cController(0, 1, 38, [(0xA0, [0x10, 0xDE]), (0xA1, 3), (0x46, [0x55]), (0xA0, [0x99])], b.n + 200)
+    b.devices.append(dev)
+    got = await b.recv(0, 6)
+    assert got == [(0, x) for x in (0xA0, 0x10, 0xDE, 0xA1, 0xA0, 0x99)], got
+    await b.clocks(400)
+    assert dev.done and dev.got == [0x3C, 0x81, 0xF7] and dev.acks == [1, 1, 1, 1, 0, 1, 1], (dev.got, dev.acks)
+    await b.clean(0)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
 async def i2c_all_roles(dut):
     """Controller, two targets with different addresses, and a monitor on one bus."""
     b = await bench(dut); await b.load("i2c")

@@ -33,7 +33,8 @@ abit:   put.A   sda +d1
 ; ---- A writes ----
         set.B   sda 1
 wnext:  pull.A                  ; after the last byte this yields the STOP or
-        ldi     c 8             ; repeated-START level instead of data
+        anc.A                   ; repeated-START level instead of data. The host may take
+        ldi     c 8             ; its time: the clock stays low until A goes on
 wbit:   put.A   sda +d1
         edge.A  scl 1 +d1 wired
         get.A   sda
