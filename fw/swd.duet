@@ -8,9 +8,12 @@
 ; Everything is LSB first. The 3-bit acknowledge and the parity bit arrive in the top bits of a byte.
 ; A changes SWDIO after the falling edge and is read on the rising one. B changes it after the rising
 ; edge, so its bits are read on the falling edge, halfway through, not at the edge that changes them.
+; With a debugger outside, B and a monitor need at least 60 clocks for each half of SWCLK: 500 kHz at 60 MHz.
 .line ck 0
 .line io 1
 
+        ldi     k 0
+        ldih    k 0x20          ; the acknowledge OK, as it arrives in sb
         set.A   ck 0
         set.A   io 0
 rest:   chk     ck 0            ; until A drives it, the clock may float high
@@ -49,27 +52,24 @@ req:    put.A   io lsb
         pull.B  nb
         anc.A
         edge.A  ck 1 +d1
+        mov     x sa            ; look at the request now: there is no time after the acknowledge
+        ldi     y 0
+        ldih    y 0x04          ; its bit 2: read or write
+        and     x y
+        cmp     x y             ; F stays as it is until the next cmp or chk
+        ldi     x 1
+        ldi     y 4
         ldi     c 3
+        anc.A
 ack:    put.B   io lsb
         edge.A  ck 0 +d1
         get.B   io lsb
         edge.A  ck 1 +d1
         djnz    ack
         push.B  hi
-        ldi     y 0
-        ldih    y 0xe0
-        mov     x sb
-        and     x y
-        ldih    y 0x20
-        cmp     x y
-        bf      noack           ; anything but OK: no data
-        ldih    y 0x04          ; bit 2 of the request: read or write
-        mov     x sa
-        and     x y
-        cmp     x y
-        ldi     x 1
-        ldi     y 4
         bf      write
+        cmp     sb k
+        bf      noack           ; anything but OK: no data
 
 read:   pull.B
         anc.A
@@ -101,7 +101,9 @@ drop:   blast   done            ; a refused write leaves data in the queue
         pull.A
         jmp     drop
 
-write:  rel.B   io              ; turnaround
+write:  cmp     sb k
+        bf      noack
+        rel.B   io              ; turnaround
         anc.A
         edge.A  ck 0 +d1
         edge.A  ck 1 +d1

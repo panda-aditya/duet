@@ -12,26 +12,28 @@ clocked bits by itself, at up to 10 MHz.
 
 **Physical lines.** 0-7 are `uio[7:0]`. 8-10 are outputs on `uo[4:2]`. 11-15 are inputs on `ui[7:3]`.
 If threads drive the same line, a 0 wins. A line that nobody drives floats on `uio` and is high on `uo`.
-Threads that should not disturb each other need different output lines and different program memory.
+Threads that should not disturb each other need different output lines and different program memory: the host can
+write to the program of a running thread, through the slot of a stopped one.
 
 **Host port.** SPI mode 0, MSB first, clock at most clk/8: `ui[0]` SCK, `ui[1]` CS_n, `ui[2]` MOSI,
 `uo[0]` MISO, `uo[1]` IRQ. A 16-bit header `{write, space[2:0], thread[1:0], addr[9:0]}` is followed
 by 16-bit words. Reads return one dummy word first. All inputs are sampled by `clk`, so in clock periods:
 SCK high and low at least 4 each; CS_n high at least 4, and low at least 4 before the first and after the last
-SCK edge; MOSI stable from 1 before to 2 after SCK rises. MISO changes 3 to 4 after SCK rises: read it as SCK
+SCK edge; MOSI stable from 1 before to 2 after SCK rises. MISO changes 2 to 4 after SCK rises: read it as SCK
 rises again.
 
 | Space | Use |
 |---|---|
 | 0 | program memory. Needs at least one stopped thread; never disturbs running ones |
 | 1 | thread registers: 0 control `{od[3:0], 0, role[1:0], run}`, 1 pc, 2 line map (4 bits per logical line), 3-5 d1-d3, 6 k, 7 y (write) or T (read) |
-| 2 | transmit queue (write): `{restart, last, byte}`. Four words; writing to a full queue loses the word and sets overflow |
+| 2 | transmit queue (write): `{restart, last, byte}`. Four words; writing to a full queue loses the word and sets overflow, unless the thread takes one on that very clock |
 | 3 | receive queue (read): `{valid, 6'b0, stream, byte}` |
 | 4 | status (write clears faults): `{0, tx level[2:0], rx level[3:0], overflow, late, fault, muted, ended, F, busy, run}` |
 
 ## How to test
 
-Load a program, set a thread's pc, line map and offsets, then write its control word. `rst_n` has to be low for at least 4 clocks. Put bytes in
+Load a program, set a thread's pc, line map and offsets, then write its control word. `rst_n` has to be low for at least 4 clocks. It takes the design
+off the pins at once, even without a clock. Put bytes in
 the transmit queue with the last one tagged. `test/test.py` does this for every protocol, and
 `tools/duethost.py` has the words. The head of each program in `fw/` says which lines and offsets it needs.
 

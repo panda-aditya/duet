@@ -23,14 +23,14 @@ the target. Start a third as a monitor and it reports both directions without to
 
 | Program | Words | Tested against |
 |---|---|---|
-| [uart](fw/uart.duet) | 16 | senders and a listener 3% off speed |
+| [uart](fw/uart.duet) | 17 | senders and a listener 3% off speed |
 | [spi](fw/spi.duet), [spi_fast](fw/spi_fast.duet) | 26, 13 | a reference target at 10 MHz and controller at 7.5 MHz, in all four modes |
-| [i2c](fw/i2c.duet) | 80 | a reference controller and target: repeated START, stretching, NACK |
-| [can](fw/can.duet) | 290 | a reference node 0.1% off speed: stuffing, CRC, arbitration, 125 and 250 kbit/s |
-| [onewire](fw/onewire.duet) | 41 | a reference master and ROM part |
-| [ps2](fw/ps2.duet) | 33 | a reference keyboard and host |
+| [i2c](fw/i2c.duet) | 91 | a reference controller and target: repeated START, stretching, NACK |
+| [can](fw/can.duet) | 314 | a reference node 0.1% off speed: stuffing, CRC, arbitration, 125 and 250 kbit/s |
+| [onewire](fw/onewire.duet) | 51 | a reference master and ROM part |
+| [ps2](fw/ps2.duet) | 50 | a reference keyboard and host |
 | [jtag](fw/jtag.duet) | 28 | a reference TAP and controller |
-| [swd](fw/swd.duet) | 109 | a reference debug port and debugger: line reset, WAIT, parity |
+| [swd](fw/swd.duet) | 132 | a reference debug port and debugger, up to 500 kHz: line reset, WAIT, parity |
 | [bits](fw/bits.duet) | 18 | a shift register: words of 1 to 8 bits at 7.5 MHz |
 
 The reference devices in [test/models.py](test/models.py) are plain Python and share nothing with the programs.

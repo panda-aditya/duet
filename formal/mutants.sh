@@ -13,7 +13,7 @@ open(p, "w", newline="").write(s.replace(f, t))
 PY
   if [ "$proof" = sim ]; then
     r=$(SRC=$d/src OUT=$d/sim ONLY=$task "$ROOT/formal/lockstep_sim.sh" 2 1 | tail -1)
-    [[ $r == *FAILED* ]] && echo "caught   $name  (simulation, $r)" || echo "MISSED   $name  (simulation, $r)"; exit 0
+    [[ $r == *" WRONG: "* ]] && echo "caught   $name  (simulation, $r)" || echo "MISSED   $name  (simulation, $r)"; exit 0
   fi
   # one counterexample is enough, so look in one corner of the starting states
   [ -n "$narrow" ] && sed -i "s/^.script.$/&\nverilog_defines $narrow/" "$d/formal/$proof.sby"
@@ -39,6 +39,13 @@ burst_forgets_input_delay|duet_thread.v|t <= bclk ? now : nowl; tgt|t <= now; tg
 offer_missed_silent|duet_thread.v|t <= nowl; busy <= 1'b0; old <= 1'b0; synced <= 1'b1; f <= !hit1;\n            if (missed) late <= 1'b1;|t <= nowl; busy <= 1'b0; old <= 1'b0; synced <= 1'b1; f <= !hit1;|sim|offer
 wrong_level|duet_thread.v|drv_val[ln] <= v;|drv_val[ln] <= !v;|sim|set
 samples_a_clock_late|duet_thread.v|d_nowl = nowl - tgt;|d_nowl = nowl - tgt - 16'd1;|sim|get
+always_late|duet_thread.v|(fresh && d_now != 0)|1'b1|sim|set
+sample_always_late|duet_thread.v|(fresh && d_nowl != 0)|1'b1|sim|chk
+drives_a_clock_late|duet_thread.v|K_DRIVE: if (due) begin|K_DRIVE: if (due && d_now != 0) begin|sim|set
+put_x_inverted|duet_thread.v|default: put_bit = x[0];|default: put_bit = !x[0];|sim|put
+put_keeps_its_bit|duet_thread.v|if (ir[4:3] == 0) o <= ir[5]|if (1'b0) o <= ir[5]|sim|put
+shift_loses_a_bit|duet_thread.v|else      sa <= lsb ? {l1, sa[15:1]}|else      sa <= lsb ? {l1, 1'b0, sa[14:1]}|sim|get
+bit_register_wrong|duet_thread.v|b <= l1;|b <= !l1;|sim|get
 monitor_drives_for_all|duet_thread.v|mine  = acts && talks;|mine  = acts;|sim|set
 offer_waits_twice|duet_thread.v|end else if (synced) synced <= 1'b0;|end else if (1'b0) synced <= 1'b0;|sim|offer
 LIST
@@ -47,4 +54,4 @@ LIST
 list | grep -E "^[^|]*(${2:-.})" > "$OUT/list"
 xargs -P"${1:-2}" -d '\n' -I{} bash -c 'one "$1"' _ {} < "$OUT/list" | tee "$OUT/results"
 n=$(grep -c '^caught' "$OUT/results"); all=$(wc -l < "$OUT/list")
-echo "$n of $all planted bugs caught; copies and logs: $OUT"; [ "$n" = "$all" ]
+echo "$n of $all planted bugs caught; copies and logs: $OUT"; [ "$n" = "$all" ] && [ "$all" -gt 0 ]

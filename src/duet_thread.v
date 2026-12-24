@@ -52,7 +52,7 @@ module duet_thread (
     output wire [`DUET_F_THREAD-1:0] f_state,
     output wire [158:0] f_key,
     input  wire         f_load,      // start from f_init: lockstep.sv only, tied low in duet_core
-    input  wire [143:0] f_init,
+    input  wire [161:0] f_init,
 `endif
     output wire [7:0]  flags
 );
@@ -224,7 +224,7 @@ module duet_thread (
       drv_oe <= 0; drv_val <= 0;
 `ifdef FORMAL
     end else if (f_load) begin
-      {role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
+      {o, x[0], lst, role, od, d1, d2, d3, map, t, sa, sb, c, f, ended, drv_oe, drv_val} <= f_init;
       run <= 1'b1; busy <= 1'b0; bst <= 1'b0; late <= 1'b0; muted <= 1'b0; synced <= 1'b0; far <= 1'b0; old <= 1'b0;
 `endif
     end else begin

@@ -22,8 +22,8 @@ of them share one timeline. Pin changes and samples land exactly at `T`. Whoever
 - So as long as no party is `LATE`, all of them hold the same `T` and the same samples. formal/ checks this.
 - Largest offset: 31743 clocks. A thread whose T runs more than 1024 clocks ahead of the clock waits before its
   next instruction.
-- T never gets more than 16383 clocks old. After a longer wait it follows the clock, and an offset from it counts
-  as `LATE`: use `anc` after a wait.
+- T never gets more than 16384 clocks old. After a longer wait it follows the clock. An offset from it, a timeout from it
+  and a calculation with it then count as `LATE`: use `anc` after a wait.
 - The host gives every thread of a conversation the same `d1`-`d3`, and the same `k` if the program uses
   `k` for more than one party's own business.
 
@@ -68,10 +68,15 @@ between the select and the first clock.
 Branches: `jmp`, `bf`/`bnf` (F), `b1`/`b0` (last sampled bit), `bsa1`/`bsa0` (bit 0 of `sa`),
 `djnz` (c), `blast`/`bnlast`, `bA`/`bnotA`. **Rule:** a branch that changes the shared conversation
 must test something seen on the wire, or something everyone computed from it. `blast`, `bnlast`, `bA`, `bnotA` and `cmp` results are private
-to one party, so those paths must rejoin before the next timed step. The assembler follows which registers
-the parties can disagree on, T included, and refuses a program that breaks this rule. After an edge with a
-timeout T counts as private until the next edge without one, because the party that makes the edge knows nothing
-of the timeout.
+to one party, so those paths must rejoin before the next timed step.
+
+The assembler follows which registers the parties can disagree on, T included, and refuses a program that breaks
+this rule. After an edge with a timeout T counts as private until the next edge without one, because the party that
+makes the edge knows nothing of the timeout. It also refuses
+
+- an `offer` that its party does not follow up with the edge it promised, on every path;
+- a loop that a party can go round alone for ever, without a wait or anything that changes what the loop tests;
+- a jump to the end of the program, where there is no instruction.
 
 ## Assembler directives
 

@@ -121,7 +121,7 @@ module duet_core (
 `endif
     duet_thread u (
 `ifdef FORMAL
-        .f_state(fst), .f_load(1'b0), .f_init(144'd0),
+        .f_state(fst), .f_load(1'b0), .f_init(162'd0),
 `endif
         .clk(clk), .rst_n(rst_n), .now(now), .nowl(nowl), .lines(s2),
         .x_en(live[1] && xslot == i), .ir(ir), .pc(pcs[i*10 +: 10]), .running(running[i]),
