@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd); export J=${1:-4} R=${2:-4} SRC=${SRC:-$here
 one() {
   read -r name step op done_by reps <<< "$1"
   D="-DSTEP=$step -DOP=$op -DDONE_BY=$done_by -DHALF=3"
-  verilator --cc --exe --build -O3 -Wno-fatal -Wno-lint -DSIM -DFORMAL -DDUET_F_THREAD=365 $D -CFLAGS "-O2 $D" \
+  verilator --cc --exe --build -O3 -Wno-fatal -Wno-lint -DSIM -DFORMAL -DDUET_F_THREAD=375 $D -CFLAGS "-O2 $D" \
     --Mdir "$OUT/$name" --top-module lockstep -o sim "$2/lockstep.sv" "$SRC/duet_thread.v" "$2/lockstep_sim.cpp" \
     > "$OUT/$name.log" 2>&1 || { echo "$name: does not build, see $OUT/$name.log"; return 1; }
   for k in $(seq 0 $((J - 1))); do "$OUT/$name/sim" $((reps * R)) 1 $k $J > "$OUT/$name.$k" & done; wait

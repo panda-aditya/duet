@@ -17,7 +17,7 @@ bmc: smtbmc bitwuzla
 cover: smtbmc bitwuzla
 
 [script]
-read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=365 duet_core.v duet_thread.v duet_host.v isolation.sv
+read_verilog -sv -formal -DFORMAL -DDUET_F_THREAD=375 duet_core.v duet_thread.v duet_host.v isolation.sv
 prep -top isolation
 
 [files]

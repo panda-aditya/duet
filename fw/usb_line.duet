@@ -6,7 +6,6 @@
 
         ldi     y 0x01
         ldih    y 0xa0          ; the CRC-16 of USB, bits reversed
-        ldi     sa 0
 next:   clr
         frame.A dp +d2 nrzi pair msg
         jmp     next

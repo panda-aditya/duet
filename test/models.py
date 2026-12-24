@@ -678,10 +678,11 @@ class UsbWire:
     """The far end of a USB cable, bit times in clocks (may be a fraction, to be off speed). Sends packets as the
     specification draws them and decodes whatever is on the pair with its own clock, started by each edge.
     `dp` is the line that idles high. While nobody drives, the resistors hold idle: it does that too, weakly."""
-    def __init__(self, dp, dm, bit, skew=0):
+    def __init__(self, dp, dm, bit, skew=0, jitter=None, stretch=0):
         self.pins, self.bit, self.skew = (dp, dm), bit, skew
         self.script, self.queue, self.packets, self.errors = None, [], [], []
         self.prev, self.next, self.nrz, self.active, self.se0 = 1, None, [], False, 0
+        self.jitter, self.stretch = jitter, stretch              # moves each edge by jitter() clocks; the last bit lasts longer
         self.ends, self.starts = [], []                          # when each packet seen ended (idle again) and began
 
     def send(self, *packets): self.queue += packets
@@ -701,7 +702,7 @@ class UsbWire:
         # ---- receive ----
         if not d and not m: self.se0 += 1
         else:
-            if self.se0 and d and self.active and self.se0 > self.bit: self.finish(n)
+            if self.se0 and d and self.active and self.se0 >= 0.9 * self.bit: self.finish(n)
             self.se0 = 0
         if d != self.prev:
             if not self.active and not d and m: self.active, self.nrz = True, []; self.level = 1; self.starts.append(n)
@@ -712,13 +713,19 @@ class UsbWire:
         self.prev = d
         # ---- send ----
         if self.script is None and self.queue and not self.active:
-            self.script, self.at, self.k = list(self.levels(self.queue.pop(0))), n, 0
+            self.script, at = [], n
+            for lv in self.levels(self.queue.pop(0)):
+                if lv is None and self.script and self.script[-1][1] is not None: at += self.stretch * self.bit
+                self.script.append((at + (self.jitter() if self.jitter and self.script else 0), lv)); at += self.bit
+            self.until, self.k = at, 0
         if self.script is not None:
-            k = int((n - self.at) / self.bit)
-            if k >= len(self.script): self.script = None
+            k = self.k
+            while k + 1 < len(self.script) and n >= self.script[k + 1][0]: k += 1
+            self.k = k
+            if n >= self.until: self.script = None
             else:
-                lv = self.script[k]
-                old = self.script[k - 1] if k and (n - self.at) - k * self.bit < self.skew else lv
+                at, lv = self.script[k]
+                old = self.script[k - 1][1] if k and n - at < self.skew else lv
                 drive(self.pins[0], lv or 0); drive(self.pins[1], 0 if old is None else 1 - old)
 
     def finish(self, n):
@@ -731,21 +738,27 @@ class UsbWire:
                 ones = 0; continue
             out.append(b); ones = ones + 1 if b else 0
         out = out[1:]
+        if len(out) % 8 == 1 and len(out) > 8: out.pop()         # 7.1.9.1: hubs may stretch the last bit
         if len(out) % 8: self.errors.append(f"{len(out)} bits"); return
         self.packets.append([sum(b << i for i, b in enumerate(out[j:j + 8])) for j in range(0, len(out), 8)])
 
 
 class HdlcNode:
     """Flags, zero insertion and NRZI or plain levels, from ISO 13239. Sends frames given without their CRC."""
-    def __init__(self, pin, bit, frames=(), start=0, nrzi=True, listen=False):
+    def __init__(self, pin, bit, frames=(), start=0, nrzi=True, listen=False, flags=None, raw=()):
         self.pin, self.bit, self.nrzi, self.frames, self.bad = pin, bit, nrzi, [], 0
         bits = [1] * 12
-        for f in frames:
-            bits += [0, 1, 1, 1, 1, 1, 1, 0]; ones = 0
+        FLAG = [0, 1, 1, 1, 1, 1, 1, 0]
+        for r in raw: bits += FLAG + r                           # bits as they are, for what should not be sent
+        for i, f in enumerate(frames):
+            # flags = how many between two frames, without idle ones; one is shared by both
+            if flags is None or not i: bits += FLAG
+            ones = 0
             for b in (b >> i & 1 for b in [*f, *crc_lsb(f, 0x8408)] for i in range(8)):
                 bits.append(b); ones = ones + 1 if b else 0
                 if ones == 5: bits.append(0); ones = 0
-            bits += [0, 1, 1, 1, 1, 1, 1, 0] + [1] * 20
+            bits += FLAG + [1] * 20 if flags is None else FLAG * flags
+        if flags is not None: bits += [1] * 20
         lv, self.wave = 1, []
         for b in bits: lv = (lv if b else 1 - lv) if nrzi else b; self.wave.append(lv)
         self.start, self.listen = start, listen

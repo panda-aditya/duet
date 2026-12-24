@@ -74,25 +74,33 @@ receiver takes its timing afresh from every change of the line. **All parties re
 
 - `pair`: USB's. The line and its neighbour (0 with 1, 2 with 3) carry opposite levels, and the named one idles high.
   A frame starts with seven 0s and a 1 (sent for you), has a 0 stuffed in after six 1s, and ends with both lines low for
-  two bits and one bit of idle. The sender starts two bits after T, or as soon as it can.
-- `flag`: HDLC's. A frame stands between 01111110 flags, with a 0 stuffed in after five 1s. It needs `msg`.
+  two bits and one bit of idle. The first byte is a PID: its halves are each other's complement. The sender starts two bits
+  after T, or as soon as it can. The last bit may arrive stretched into two, as USB allows for hubs.
+- `flag`: HDLC's. A frame stands between 01111110 flags, with a 0 stuffed in after five 1s. It needs `msg`, and takes no `nb`.
 
 With `msg` the sender takes one message from its queue, once all of it is there or the queue is full. With `nb` too it
 does not wait: if there is none, it sends the high byte of `o` alone. Without `msg` it always sends just that byte. A message whose
-last word is tagged restart is chained to the next one: they count as there only together. With `to`, F=1 if nothing has
-come `d1` after T; a sender that starts later than that is `LATE`, as is one whose queue runs dry inside a frame.
+last word is tagged restart is chained to the next one: they count as there only together. A sender whose queue runs dry inside a frame
+is `LATE`. With `to`, F=1 if nothing has begun `d1` after T; a sender that starts later than that is `LATE`.
 
 Every byte goes to the hosts of the others as it comes, the first of a frame marked. `quiet` (only with `pair`) leaves out
 the other party's host, not a monitor's. Afterwards, for every party:
 
 - T is the moment the pair went idle, or the time of a sample inside the closing flag;
-- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), empty, or timed out. Then `x` and `sb` are 0;
+- F says that the frame was bad: cut inside a byte, seven 1s in a row (which also ends it), a first byte that is no PID, timed out, or, for a
+  party that listens, a byte that found its receive queue full. Then `x`, `sa` and `sb` are 0;
 - `sb` holds the first byte of this frame, and above it that of the frame before; `sa` the last 16 bits;
-- `x` is a CRC with polynomial `y`, bits reversed, that started from all 1s. With `pair` it leaves out the first byte. With `flag`
-  it has also taken in the first six bits of the closing flag. Either way a good frame leaves a constant.
+- `x` is a CRC with polynomial `y`, bits reversed, that started from all 1s. With `pair` it leaves out the first byte. A good
+  frame leaves a constant;
+- the sampled bit is 1, with F, after both lines of a pair were low for more than 8 bits: a USB reset. Otherwise a pair leaves 0.
 
-Whoever starts to listen in the middle of a sync still gets the frame, up to 8 bits after T. The next USB packet may come 2 bits
-after the last, so at 5 clocks per bit there is time for 9 instructions, the next `frame` included. With `flag`, listen before it starts.
+What is no frame at all does not end the instruction: a spike, both lines low for a short time without data (USB's keep-alive), flags
+or scraps of under 7 bits between them. It goes on looking, until the timeout if there is one. A line that is held low holds the instruction as well.
+
+Whoever starts to listen in the middle of a pair's sync still gets the frame, up to 8 bits after T; later it is `LATE`. The next USB packet may
+come 2 bits after the last, so at 5 clocks per bit there is time for 9 instructions, the next `frame` included.
+Two frames may share one flag. The unit keeps listening after a closing flag, so the program has 6 bits to reach the next `frame` on the same
+line; no other timed instruction may come between. If it takes longer and data has come, that frame is lost and the party is `LATE`.
 
 Branches: `jmp`, `bf`/`bnf` (F), `b1`/`b0` (last sampled bit), `bsa1`/`bsa0` (bit 0 of `sa`),
 `djnz` (c), `blast`/`bnlast`, `bA`/`bnotA`. **Rule:** a branch that changes the shared conversation
