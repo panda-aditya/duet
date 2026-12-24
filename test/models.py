@@ -208,7 +208,7 @@ class OneWireDevice:
 
     def step(self, n, pads, drive):
         v = pads >> self.pin & 1
-        if self.prev and not v:
+        if self.prev and not v and not self.low_from <= n <= self.low_until:   # not its own pulse
             self.fell = n
             if self.out:
                 if not self.out.pop(0): self.low_from, self.low_until = n, n + 30 * self.us
@@ -216,6 +216,7 @@ class OneWireDevice:
         if not self.prev and v and n - self.fell >= 480 * self.us:
             self.low_from, self.low_until = n + 30 * self.us, n + 150 * self.us
             self.log.append("R"); self.bits, self.out, self.look = [], [], None
+            self.fell = n                                         # its own pulse is no second reset
         if self.look is not None and n >= self.look and n - self.fell < 100 * self.us:
             self.look = None; self.bits.append(v)
             if len(self.bits) == 8:
@@ -349,14 +350,21 @@ class SwdTarget:
     """Arm debug interface, line level: 32-bit registers by request address, answers with `ack`."""
     def __init__(self, ck, io, regs, ack=1):
         self.p, self.regs, self.ack, self.log = (ck, io), regs, ack, []
-        self.prev, self.out = 0, None
-        self.script = self.run(); next(self.script)
+        self.prev, self.out, self.ones = 1, None, 0               # the clock floats high at first
+        self.script = self.dead(); next(self.script)              # deaf until the first line reset
 
     def step(self, n, pads, drive):
         ck, io = (pads >> i & 1 for i in self.p)
-        if ck and not self.prev: self.script.send(io)             # reads and then drives on rising edges
+        if ck and not self.prev:                                  # reads and then drives on rising edges
+            if self.ones >= 50 and not io:                        # line reset: 50 clocks high, then low
+                self.log.append("reset"); self.out = None; self.script = self.run(); next(self.script)
+            else: self.script.send(io)
+            self.ones = self.ones + 1 if io else 0
         self.prev = ck
         if self.out is not None: drive(self.p[1], self.out)
+
+    def dead(self):
+        while True: yield
 
     def run(self):
         while True:
@@ -364,7 +372,7 @@ class SwdTarget:
             r = []
             for _ in range(7): r.append((yield))
             ok = sum(r[:4]) % 2 == r[4] and r[5:] == [0, 1]
-            if not ok: self.log.append("bad request"); continue
+            if not ok: self.log.append("bad request"); yield from self.dead()
             read, addr = r[1], r[0] | r[2] << 1 | r[3] << 2
             yield
             for i in range(3): self.out = self.ack >> i & 1; yield
@@ -401,6 +409,8 @@ class SwdHost(Script):
         return v
 
     def run(self):
+        for v in [1] * 56 + [0xE79E >> i & 1 for i in range(16)] + [1] * 53 + [0] * 8:
+            yield from self.clock(v)                              # line reset, JTAG-to-SWD, line reset
         for req, value in self.ops:
             for i in range(8): yield from self.clock(req >> i & 1)
             yield from self.clock(None)

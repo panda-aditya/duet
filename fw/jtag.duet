@@ -8,24 +8,30 @@
 .line tdo 3
 
         set.A   tck 0
+rest:   chk     tck 0            ; until A drives it, the clock may float high
+        bf      rest
         ldi     y 0
-next:   pull.A
-        mov.A   x o
-        pull.A
         pull.B  nb
-        anc.A
-        ldi     c 8
-bit:    put.A   tms x
+        put.B   tdo lsb
+        jmp     next
+bit:    put.B   tdo lsb         ; TDO changes on the falling edge
+first:  put.A   tms x
         crc.A   x y lsb         ; with y = 0: x >> 1
         put.A   tdi lsb
-        put.B   tdo lsb         ; TDO changes on the falling edge
         edge.A  tck 1 +d1
         get.A   tms lsb
         get.A   tdi lsb
         get.B   tdo lsb
         edge.A  tck 0 +d1
         djnz    bit
+        pull.B  nb              ; B first: a controller may go straight on
+        put.B   tdo lsb
         push.A
         push.A  hi
         push.B  hi
-        jmp     next
+next:   pull.A
+        mov.A   x o
+        pull.A
+        anc.A
+        ldi     c 8
+        jmp     first

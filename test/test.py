@@ -93,13 +93,14 @@ class Bench:
             await self.clocks(200)
         raise AssertionError(f"thread {t}: wanted {n} bytes, got {got}")
 
-    async def talk(self, feeds, wants, limit=400):
-        """Keep the queues of `feeds` {thread: words} filled while collecting `wants` {thread: count}."""
+    async def talk(self, feeds, wants, limit=400, burst=4):
+        """Keep the queues of `feeds` {thread: words} filled while collecting `wants` {thread: count}.
+        A smaller burst keeps a fast sender from outrunning the reader."""
         feeds, got = {t: list(w) for t, w in feeds.items()}, {t: [] for t in wants}
         for _ in range(limit):
             for t in {**feeds, **wants}:
                 s = (await self.read(STATUS, 1, t))[0]
-                room, have = 4 - (s >> 12 & 7), s >> 8 & 15
+                room, have = min(4 - (s >> 12 & 7), burst), s >> 8 & 15
                 if feeds.get(t) and room:
                     await self.write(TX, feeds[t][:room], t); del feeds[t][:room]
                 if t in got and have:
@@ -505,7 +506,7 @@ async def jtag_controller(dut):
     dev = JtagTap(0, 1, 2, 3, 0x149511C3, reg=0x55); b.devices.append(dev)
     await b.run(2, MONITOR, [0, 1, 2, 3], (45, 0, 0)); await b.run(0, A, [0, 1, 2, 3], (45, 0, 0))
     tms, tdi = (lsb_bytes([x[i] for x in JTAG]) for i in (0, 1))
-    got = await b.talk({0: [w for p in zip(tms, tdi) for w in p]}, {0: len(tms), 2: 3 * len(tms)})
+    got = await b.talk({0: [w for p in zip(tms, tdi) for w in p]}, {0: len(tms), 2: 3 * len(tms)}, burst=2)
     tdo = [w >> i & 1 for _, w in got[0] for i in range(8)]
     assert sum(v << i for i, v in enumerate(tdo[9:41])) == 0x149511C3
     assert lsb_bytes(tdo[56:64]) == [0x55] and lsb_bytes(tdo[69:77]) == [0xA7] and dev.reg == 0x3C
@@ -520,7 +521,7 @@ async def jtag_device(dut):
     b = await bench(dut); await b.load("jtag")
     await b.write(TX, [0xC5, 0x3A, 0x0F], 0)
     await b.run(0, B, [0, 1, 2, 3], (45, 0, 0))
-    dev = JtagController(0, 1, 2, 3, 60, JTAG[:24], b.n + 200); b.devices.append(dev)
+    dev = JtagController(0, 1, 2, 3, 80, JTAG[:24], b.n + 200); b.devices.append(dev)
     got = (await b.talk({}, {0: 6}))[0]
     seen = [w >> i & 1 for _, w in got for i in range(8)]
     assert list(zip(seen[::2], seen[1::2])) == JTAG[:24]
@@ -544,7 +545,7 @@ async def swd_controller(dut):
     dev, v = SwdTarget(0, 1, {0: 0x2BA01477, 2: 0}), 0xDEADBEEF; b.devices.append(dev)
     await b.run(2, MONITOR, [0, 1], (40, 0, 0)); await b.run(0, A, [0, 1], (40, 0, 0))
     r0, w2, r2 = swd_request(0, 1), swd_request(2, 0), swd_request(2, 1)
-    words = message([r0]) + message([w2] + swd_data(v)) + message([r2])
+    words = message([0xFF] * 7 + [0x3F]) + message([r0]) + message([w2] + swd_data(v)) + message([r2])
     got = await b.talk({0: words}, {0: 13, 2: 21})
     ok, reply = (1, 0x20), lambda x: [(1, d) for d in x.to_bytes(4, "little")] + [(1, bin(x).count("1") % 2 << 7)]
     assert got[0] == [ok, *reply(0x2BA01477), ok, ok, *reply(v)], got[0]
@@ -554,7 +555,7 @@ async def swd_controller(dut):
     got = await b.talk({0: message([w2] + swd_data(1))}, {0: 1}); assert got[0] == [(1, 0x40)]
     dev.ack = 1
     got = await b.talk({0: message([r2])}, {0: 6}); assert got[0] == [ok, *reply(v)]
-    assert dev.log == [("read", 0), ("write", 2, v), ("read", 2), "refused", ("read", 2)], dev.log
+    assert dev.log == ["reset", ("read", 0), ("write", 2, v), ("read", 2), "refused", ("read", 2)], dev.log
     await b.clean(0)
 
 

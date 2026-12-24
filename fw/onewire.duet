@@ -18,15 +18,19 @@ reset:  edge.A  dq 1 +d3
         set.B   dq 1 +d2
         bnf     here
         fault                   ; nobody answered
-here:   chk     dq 1 +d3
+here:   chk     dq 1 +d1        ; the presence pulse may be longer than ours
+        bf      here
         clr
         ldi     x 1
+        ldi     c 8
         pull.A
         pull.B
         anc.A
+        edge.A  dq 0 +d3        ; A alone sees to the recovery time: B must be ready before
+        jmp     slot
 next:   ldi     c 8
 bit:    edge.A  dq 0 +d1        ; every slot starts with A pulling low
-        put.B   dq lsb
+slot:   put.B   dq lsb
         put.A   dq +d1 lsb      ; a 1 lets go after 6 us
         get.A   dq +d1 lsb      ; everyone looks after 12 us
         set.B   dq 1 +d2
