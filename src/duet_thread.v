@@ -70,11 +70,23 @@ module duet_thread (
   reg [1:0]  ln, ln2, tosel;
   reg        v, v2, tog, rel, wired, hard, chk, lsb, strm;
 
+  // ---- burst unit state (a run of clocked bits, see docs/isa.md) --------------
+  localparam B_START = 2'd0, B_RUN = 2'd1, B_DRAIN = 2'd2;
+  reg        bst;            // the event in progress is a burst
+  reg        bstm;           // byte stream: queues, and an end line
+  reg        bcpha, blead, bclk;   // sample on the trailing edge; level of the leading edge; we clock it
+  reg [1:0]  bs, bda, bdb;
+  reg [15:0] bdt;
+  reg        phase, need, pusha, pushb;
+  reg [3:0]  nd, ns;         // bits still to be clocked, and to be sampled, minus 1
+  reg [2:0]  smp;            // the sampling edge on its way through the input path
+
   assign flags = {ovf, late, fault, muted, ended, f, busy, run};
 
   // ---- decode -----------------------------------------------------------------
   wire [3:0] op   = ir[15:12];
-  wire [1:0] act  = ir[11:10];
+  wire       is_burst = (op == 4'd8) || (op == 4'd11);
+  wire [1:0] act  = is_burst ? {1'b0, ir[10]} : ir[11:10];
   wire       acts = !muted && (act == 2'd2 || act == role);
 
   // Selected with plain wires: a function that reads module signals is not
@@ -90,11 +102,19 @@ module duet_thread (
   wire pull_stall = is_pull && acts && !lst && !tx_valid && !ir[7];
   wire ex = go && !pull_stall;
 
-  assign tx_pop  = ex && is_pull && acts && !lst && tx_valid;
-  wire   deliver = ex && is_push && !muted && (act != role);
+  // A burst moves bytes to and from the queues itself. The thread is busy then, so the
+  // instruction slot and the burst never want a queue in the same cycle.
+  wire   talks   = !muted && !role[1];                        // A or B, still taking part
+  wire   bpull   = busy && bst && need && talks;
+  wire   bpusha  = busy && bst && pusha;
+  wire   bpushb  = busy && bst && pushb && !pusha;
+  assign tx_pop  = (ex && is_pull && acts && !lst && tx_valid) || (bpull && !lst && tx_valid);
+  wire   deliver = (ex && is_push && !muted && (act != role))
+                || (bpusha && !muted && role != 2'd0) || (bpushb && !muted && role != 2'd1);
   assign rx_push = deliver && !rx_full;
-  wire [15:0] s_sel = act[0] ? sb : sa;
-  assign rx_data = {act[0], ir[8] ? s_sel[15:8] : s_sel[7:0]};
+  wire        s_b   = busy ? bpushb : act[0];
+  wire [15:0] s_sel = s_b ? sb : sa;
+  assign rx_data = {s_b, (!busy && ir[8]) ? s_sel[15:8] : s_sel[7:0]};
 
   always @* begin
     case (ir[6:4])
@@ -152,8 +172,33 @@ module duet_thread (
   wire        hit1  = duel && (l1 == v);
   wire        hit2  = duel && (l2 == (tog ? !b : v2));
 
+  // ---- burst unit conditions ------------------------------------------------
+  // The clocking party makes edges from `now` and samples three clocks later, when they come
+  // back through the synchroniser. Everyone else takes both from the edge as it arrives.
+  wire        lck   = l1;
+  wire        lda   = lines[map[{bda, 2'b00} +: 4]];
+  wire        ldb   = lines[map[{bdb, 2'b00} +: 4]];
+  wire        lend  = lines[map[{ln ^ bda ^ bdb, 2'b00} +: 4]];
+  wire        level = phase ? !blead : blead;                 // the level the next edge brings
+  wire        brun  = busy && bst && (bs == B_RUN);
+  wire        bquit = busy && bst && bstm && !bclk && lend && !pusha && !pushb
+                      && !(brun && lck == level && phase);
+  wire        bedge = brun && (bclk ? due : (lck == level)) && !bquit;
+  wire        btake = bedge && (phase == bcpha);              // this edge samples
+  wire        bsamp = bclk ? smp[2] : btake;
+  wire        bfin  = bedge && phase && (nd == 4'd0);         // last edge of the byte or burst
+  wire        bgo   = busy && bst && (bs == B_START) && due && !(need && talks && bclk);
+  wire        bstop = bstm && bclk && ended;
+  // The next bit goes out as the burst starts and on trailing edges, or on leading edges with cpha.
+  wire        bput  = talks && ((!bcpha && (bgo || (bedge && phase && (!bfin || (bstm && !(need && bclk))))))
+                             || ( bcpha && bedge && !phase));
+  wire [1:0]  bln   = role[0] ? bdb : bda;
+  wire        bbit  = lsb ? o[0] : o[15];
+
   always @(posedge clk) begin
     if (!rst_n) begin
+      bst <= 0; bstm <= 0; bcpha <= 0; blead <= 0; bclk <= 0; bs <= 0; bda <= 0; bdb <= 0; bdt <= 0;
+      phase <= 0; need <= 0; pusha <= 0; pushb <= 0; nd <= 0; ns <= 0; smp <= 0;
       run <= 0; role <= 0; od <= 0; d1 <= 0; d2 <= 0; d3 <= 0; k <= 0; map <= 16'h3210;
       pc <= 0; t <= 0; o <= 0; sa <= 0; sb <= 0; c <= 0; x <= 0; y <= 0;
       f <= 0; b <= 0; lst <= 0; rs <= 0; ended <= 0; synced <= 0; muted <= 0;
@@ -169,7 +214,50 @@ module duet_thread (
       if (busy) begin
         fresh <= 1'b0;
         if (!d_nowl[15]) armed <= 1'b1;
-        case (kind)
+        if (bst) begin
+          smp <= {smp[1:0], btake && bclk};
+          if (bgo) begin
+            t <= bclk ? now : t; tgt <= now + bdt; phase <= 1'b0;
+            bs <= bstop ? B_DRAIN : B_RUN;
+          end
+          if (bedge) begin
+            t <= bclk ? now : nowl; tgt <= tgt + bdt; phase <= !phase;
+            if (bclk) begin drv_val[ln] <= level; drv_oe[ln] <= !(od[ln] && level); end
+            if (phase) nd <= bfin ? 4'd7 : nd - 4'd1;
+            if (bfin) begin
+              if (!bstm || bstop) bs <= B_DRAIN;
+              else if (bclk && need) begin bs <= B_START; tgt <= now; end   // the clock pauses for data
+            end
+          end
+          if (bput) begin
+            drv_val[bln] <= bbit; drv_oe[bln] <= !(od[bln] && bbit);
+            o <= lsb ? {1'b0, o[15:1]} : {o[14:0], 1'b0};
+          end
+          // The byte is used up once its last bit has been driven: fetch the next one now
+          if (bstm && bedge && nd == (bcpha ? 4'd0 : 4'd1) && phase == !bcpha) need <= 1'b1;
+          else if (bpull) begin
+            if (lst) begin ended <= 1'b1; o <= {16{rs}}; need <= 1'b0; end
+            else if (tx_valid) begin
+              o <= {tx_data[7:0], tx_data[7:0]}; lst <= tx_data[8]; rs <= tx_data[9]; need <= 1'b0;
+            end else if (!bclk) begin o <= 16'd0; need <= 1'b0; end
+          end
+          if (bsamp) begin
+            sa <= lsb ? {lda, sa[15:1]} : {sa[14:0], lda};
+            sb <= lsb ? {ldb, sb[15:1]} : {sb[14:0], ldb};
+            b  <= ldb;
+            ns <= (ns == 4'd0) ? 4'd7 : ns - 4'd1;
+            if (bstm && ns == 4'd0) begin pusha <= 1'b1; pushb <= 1'b1; end
+          end
+          if (pusha) pusha <= 1'b0; else if (pushb) pushb <= 1'b0;
+          if (deliver && rx_full) ovf <= 1'b1;
+          if (bs == B_DRAIN && smp == 3'd0 && !pusha && !pushb) begin
+            busy <= 1'b0; bst <= 1'b0; if (bstm) f <= 1'b1;
+          end
+          if (bquit) begin                                   // the end line rose
+            busy <= 1'b0; bst <= 1'b0; f <= 1'b1; synced <= 1'b1; t <= nowl;
+            if (ns != 4'd7) fault <= 1'b1;                   // in the middle of a byte
+          end
+        end else case (kind)
           K_DRIVE: if (due) begin
             drv_val[ln] <= v;
             drv_oe[ln]  <= !rel && !(od[ln] && v);
@@ -277,6 +365,13 @@ module duet_thread (
             if (ir[13:10] == 4'd5) c <= c - 16'd1;
             if (taken) pc <= ir[9:0];
           end
+          4'd8, 4'd11: begin                                                   // STREAM, BURST
+            busy <= 1'b1; bst <= 1'b1; bs <= B_START; bstm <= !op[0]; bclk <= acts;
+            bcpha <= ir[11]; blead <= ir[5]; bda <= ir[4:3]; bdb <= ir[2:1]; lsb <= ir[0];
+            bdt <= dv[{ir[7:6], 4'd0} +: 16]; tgt <= t;
+            phase <= 1'b0; need <= 1'b0; pusha <= 1'b0; pushb <= 1'b0; smp <= 3'd0;
+            nd <= op[0] ? c[3:0] - 4'd1 : 4'd7; ns <= op[0] ? c[3:0] - 4'd1 : 4'd7;
+          end
           default: ;
         endcase
       end
@@ -286,7 +381,7 @@ module duet_thread (
       if (cfg_we) case (cfg_addr)
         3'd0: begin
           run <= cfg_wd[0]; role <= cfg_wd[2:1]; od <= cfg_wd[7:4];
-          busy <= 0; drv_oe <= 0; t <= now;
+          busy <= 0; bst <= 0; drv_oe <= 0; t <= now;
           f <= 0; lst <= 0; rs <= 0; ended <= 0; synced <= 0; muted <= 0;
         end
         3'd1: pc  <= cfg_wd[9:0];

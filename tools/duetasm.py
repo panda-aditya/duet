@@ -3,6 +3,9 @@
 
     python3 tools/duetasm.py fw/spi.duet            # listing
     python3 tools/duetasm.py fw/spi.duet -o spi.hex # one 16-bit word per line
+    python3 tools/duetasm.py fw/spi_fast.duet -D MODE="cpol cpha" -D IDLE=1
+
+`.def NAME text` gives $NAME a default that -D (or defs=) replaces.
 
 An instruction is  op[.party] operands [+dN] [flags]   with party A, B or all.
 See docs/isa.md.
@@ -23,11 +26,20 @@ class AsmError(Exception):
     pass
 
 
-def assemble(text, origin=0):
+def assemble(text, origin=0, defs=None):
     """Return (words, labels, listing)."""
-    lines, labels, prog = {}, {}, []
+    lines, labels, prog, given = {}, {}, [], dict(defs or {})
+    sub = dict(given)
     for no, raw in enumerate(text.splitlines(), 1):
         s = raw.split(";")[0].strip()
+        if s.startswith(".def "):
+            _, name, *rest = s.split(None, 2)
+            sub.setdefault(name, rest[0] if rest else "")
+            continue
+        try:
+            s = re.sub(r"\$(\w+)", lambda m: sub[m[1]], s)
+        except KeyError as e:
+            raise AsmError(f"line {no}: ${e.args[0]} is not defined") from None
         while (m := re.match(r"(\w+):\s*", s)):
             if m[1] in labels:
                 raise AsmError(f"line {no}: label {m[1]} defined twice")
@@ -68,7 +80,7 @@ def _encode(tok, lines, labels):
     for t in [t for t in a if t.startswith("+")]:
         dt = DT[t] << 6
         a.remove(t)
-    flags = {t for t in a if t in ("lsb", "wired", "nb", "hi")}
+    flags = {t for t in a if t in ("lsb", "wired", "nb", "hi", "cpol", "cpha")}
     a = [t for t in a if t not in flags]
 
     def ln(s):
@@ -101,6 +113,14 @@ def _encode(tok, lines, labels):
             return w | ln(a[1][:-1]) << 6 | 1 << 3
         l2, v2 = a[1].split("=")
         return w | ln(l2) << 6 | _bit(v2) << 4
+    if name in ("stream", "burst"):           # stream.A clock a_data b_data +dN [cpol] [cpha] [lsb]
+        if who not in ("A", "B"):
+            raise ValueError(f"{name} needs .A or .B: the party that makes the clock")
+        ck, da, db = (ln(x) for x in a)
+        if name == "stream" and len({ck, da, db}) != 3:
+            raise ValueError("stream needs three different lines; the fourth ends it")
+        return ((8 if name == "stream" else 11) << 12 | ("cpha" in flags) << 11 | p | ck << 8 | dt
+                | ("cpol" not in flags) << 5 | da << 3 | db << 1 | ("lsb" in flags))
     if name == "pull":
         return 7 << 12 | p | ("nb" in flags) << 7
     if name == "push":
@@ -123,9 +143,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("source"); ap.add_argument("-o", "--output")
     ap.add_argument("--origin", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("-D", action="append", default=[], metavar="NAME=TEXT")
     ns = ap.parse_args()
     try:
-        ws, _, lst = assemble(open(ns.source).read(), ns.origin)
+        ws, _, lst = assemble(open(ns.source).read(), ns.origin, dict(d.split("=", 1) for d in ns.D))
     except AsmError as e:
         sys.exit(f"{ns.source}: {e}")
     if ns.output:

@@ -68,8 +68,8 @@ class Bench:
     async def read(self, space, n, t=0, addr=0):
         return (await self.xfer([header(0, space, t, addr)] + [0] * (n + 1)))[2:]
 
-    async def load(self, name, origin=0):
-        words, _, _ = assemble((ROOT / "fw" / f"{name}.duet").read_text(), origin)
+    async def load(self, name, origin=0, **defs):
+        words, _, _ = assemble((ROOT / "fw" / f"{name}.duet").read_text(), origin, defs)
         await self.write(PROG, words, addr=origin)
         return words
 
@@ -241,12 +241,101 @@ async def spi_random(dut):
         await b.clean(0, 1, 2)
 
 
+MODES = [dict(), dict(MODE="cpha"), dict(MODE="cpol", IDLE="1"), dict(MODE="cpol cpha", IDLE="1")]
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def spi_fast_controller(dut):
+    """10 and 7.5 MHz in every mode, with a target whose data comes a clock after the edge."""
+    for mode, defs in enumerate(MODES):
+        for half in (3, 4):
+            b = await bench(dut); await b.load("spi_fast", **defs)
+            dev, rec = SpiTarget(0, 1, 2, 3, [0xC3, 0x5A, 0x81, 0x7E], mode, tco=1), Recorder(1)
+            await b.run(0, A, [0, 1, 2, 3], (half, 16, 0))
+            await b.clocks(40); b.devices += [dev, rec]
+            data = [0x9F, 0x01, 0xE7, 0x80]
+            await b.write(TX, message(data), 0)
+            assert await b.recv(0, 4) == [(1, x) for x in dev.reply]
+            await b.clocks(100)
+            assert dev.frames == [data], (mode, half, dev.frames)
+            t = [n for n, _ in rec.ev[1:]]
+            gaps = [y - x for x, y in zip(t, t[1:])]
+            assert len(t) == 64 and min(gaps) == half and gaps.count(half) >= 60, (mode, half, gaps)
+            await b.clean(0)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def spi_fast_target(dut):
+    """An outside controller in every mode, with no pause between bytes, against a target and a monitor."""
+    for mode, defs in enumerate(MODES):
+        for half in (4, 5, 11):
+            b = await bench(dut); await b.load("spi_fast", **defs)
+            up, down = [0xB4, 0x2D, 0xFF, 0x01], [0x12, 0xEF, 0x80, 0x55]
+            idle = SpiController(4, 5, 6, 7, half, down, 10**9, mode); b.devices.append(idle)
+            await b.run(0, B, [4, 5, 6, 7], (half, 16, 0)); await b.run(1, MONITOR, [4, 5, 6, 7], (half, 16, 0))
+            await b.write(TX, up, 0)
+            dev = SpiController(4, 5, 6, 7, half, down, b.n + 20, mode, lead=40); b.devices[:] = [dev]
+            assert await b.recv(0, 4) == [(0, x) for x in down]
+            assert pack(dev.sampled) == up, (mode, half)
+            assert await b.recv(1, 8) == [p for d, u in zip(down, up) for p in ((0, d), (1, u))]
+            await b.clean(0, 1)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def spi_fast_all_roles(dut):
+    """Random messages at 10 MHz between two threads, with a third listening."""
+    rnd = random.Random(11)
+    for mode, defs in enumerate(MODES):
+        b = await bench(dut); await b.load("spi_fast", **defs)
+        for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0, 1, 2, 3], (3, 16, 0))
+        for _ in range(4):
+            n = rnd.randint(1, 4)
+            down, up = ([rnd.getrandbits(8) for _ in range(n)] for _ in "ab")
+            await b.write(TX, up, 1); await b.write(TX, message(down), 0)
+            assert await b.recv(0, n) == [(1, x) for x in up]
+            assert await b.recv(1, n) == [(0, x) for x in down]
+            assert await b.recv(2, 2 * n) == [p for d, u in zip(down, up) for p in ((0, d), (1, u))]
+        await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def spi_burst_is_the_loop(dut):
+    """STREAM means the bit loop of spi.duet: the two programs can hold a conversation in any combination."""
+    for progs in ((0, 0x100, 0x100), (0x100, 0, 0), (0x100, 0, 0x100), (0, 0x100, 0)):
+        b = await bench(dut); await b.load("spi"); await b.load("spi_fast", 0x100)
+        for t, role in ((1, B), (2, MONITOR), (0, A)):
+            await b.run(t, role, [0, 1, 2, 3], (40, 16, 0), pc=progs[t])
+        down, up = [0xA5, 0x3C, 0x81], [0x0F, 0x77, 0xF1]
+        await b.write(TX, up, 1); await b.write(TX, message(down), 0)
+        assert await b.recv(0, 3) == [(1, x) for x in up]
+        assert await b.recv(1, 3) == [(0, x) for x in down]
+        assert await b.recv(2, 6) == [p for d, u in zip(down, up) for p in ((0, d), (1, u))]
+        await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def spi_broken_frame(dut):
+    """Select drops in the middle of a byte: the target flags it and is ready for the next frame."""
+    b = await bench(dut); await b.load("spi_fast")
+    await b.run(0, B, [4, 5, 6, 7], (5, 16, 0))
+    bad = SpiController(4, 5, 6, 7, 5, [0x12, 0xEF], b.n + 200, lead=40, cut=21); b.devices.append(bad)
+    await b.clocks(600)
+    assert await b.recv(0, 1) == [(0, 0x12)]
+    assert (await b.read(STATUS, 1, 0))[0] & FAULT
+    await b.write(STATUS, [0], 0); await b.write(TX, [0x99], 0)
+    good = SpiController(4, 5, 6, 7, 5, [0x34], b.n + 200, lead=40); b.devices[:] = [good]
+    assert await b.recv(0, 1) == [(0, 0x34)]
+    assert pack(good.sampled) == [0x99]
+    await b.clean(0)
+
+
 @cocotb.test(timeout_time=4, timeout_unit="ms", skip=GATES)
 async def roles_agree_on_time(dut):
     """After every EDGE, all parties hold the same T, to the clock, at the same program address."""
     for fw, pins, d, od, k, tx in (
             ("uart", [0], UART_D, 0, 0, [0x35, 0xC2]),
             ("spi", [0, 1, 2, 3], SPI_D, 0, 0, message([0x6C, 0x93])),
+            ("spi_fast", [0, 1, 2, 3], (3, 16, 0), 0, 0, message([0x6C, 0x93])),
             ("i2c", [0, 1], I2C_D, 3, 0x50 << 1, message([0xA0, 0x77, 0x18]))):
         b = await bench(dut); words = await b.load(fw)
         after_edge = {i + 1 for i, w in enumerate(words) if w >> 12 == 1}

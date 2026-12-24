@@ -34,43 +34,48 @@ class Uart:
 
 
 class SpiTarget:
-    """Mode 0: samples MOSI on SCK rise, changes MISO on SCK fall."""
-    def __init__(self, sck, mosi, miso, cs, reply):
-        self.p, self.reply = (sck, mosi, miso, cs), list(reply)
-        self.sck, self.cs, self.frames = 0, 1, []
+    """Any mode. Data changes `tco` clocks after the edge that calls for it."""
+    def __init__(self, sck, mosi, miso, cs, reply, mode=0, tco=0):
+        self.p, self.reply, self.cpol, self.cpha = (sck, mosi, miso, cs), list(reply), mode >> 1, mode & 1
+        self.sck, self.cs, self.frames, self.out = 0, 1, [], [0] * (tco + 1)
 
     def step(self, n, pads, drive):
         sck, mosi, miso, cs = (pads >> i & 1 for i in self.p)
-        if self.cs and not cs: self.bits, self.k = [], 0
+        sck ^= self.cpol                                  # 1 = away from idle
+        if self.cs and not cs: self.bits, self.k = [], -self.cpha
         if not cs:
-            if sck and not self.sck: self.bits.append(mosi)
-            if self.sck and not sck: self.k += 1
-            byte = self.reply[self.k // 8] if self.k // 8 < len(self.reply) else 0
-            drive(self.p[2], byte >> (7 - self.k % 8) & 1)
+            lead, trail = sck and not self.sck, self.sck and not sck
+            if trail if self.cpha else lead: self.bits.append(mosi)
+            if lead if self.cpha else trail: self.k += 1
+            k = max(self.k, 0)
+            byte = self.reply[k // 8] if k // 8 < len(self.reply) else 0
+            self.out = self.out[1:] + [byte >> (7 - k % 8) & 1]
+            drive(self.p[2], self.out[0])
         if cs and not self.cs: self.frames.append(pack(self.bits))
         self.sck, self.cs = sck, cs
 
 
 class SpiController:
-    def __init__(self, sck, mosi, miso, cs, half, data, start):
-        self.p, self.half, self.start = (sck, mosi, miso, cs), half, start
+    """Any mode, no gaps between bytes. `half` clocks per half period, `lead` from select to the first
+    clock edge. With `cut`, chip select rises after that many clock edges."""
+    def __init__(self, sck, mosi, miso, cs, half, data, start, mode=0, lead=None, cut=None):
+        self.p, self.half, self.cpol, self.cpha = (sck, mosi, miso, cs), half, mode >> 1, mode & 1
+        self.start, self.t0 = start, start + (half if lead is None else lead)
         self.bits = [b >> (7 - i) & 1 for b in data for i in range(8)]
+        self.edges = 2 * len(self.bits) if cut is None else cut
         self.sampled, self.done, self.last = [], False, -1
 
     def step(self, n, pads, drive):
         sck, mosi, miso, cs = self.p
-        h = (n - self.start) // self.half            # half periods since select
-        nb = len(self.bits)
-        active = 0 <= h < 2 * nb + 2
-        drive(cs, 0 if active else 1)
-        i = (h - 1) // 2
-        drive(sck, 1 if active and h >= 1 and h % 2 == 1 and i < nb else 0)
-        k = min(max(h, 0) // 2, nb - 1)
-        drive(mosi, self.bits[k])
-        if active and h % 2 == 1 and h != self.last and i < nb:
-            self.sampled.append(pads >> miso & 1)     # level as SCK rises
-        self.last = h
-        self.done = h >= 2 * nb + 4
+        h = (n - self.t0) // self.half if n >= self.t0 else -1     # index of the latest clock edge
+        drive(cs, 0 if n >= self.start and h <= self.edges else 1)
+        i = min(h, self.edges - 1)
+        drive(sck, (i >= 0 and i % 2 == 0) ^ self.cpol)
+        k = i // 2 if self.cpha else (i + 1) // 2
+        drive(mosi, self.bits[min(max(k, 0), len(self.bits) - 1)])
+        if h != self.last and 0 <= h < self.edges and h % 2 == self.cpha:
+            self.sampled.append(pads >> miso & 1)                   # the level as the edge is made
+        self.last, self.done = h, h >= self.edges + 3
 
 
 class I2cTarget:
