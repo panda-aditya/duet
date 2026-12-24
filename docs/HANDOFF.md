@@ -115,14 +115,15 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 
 ## Next steps
 
-1. **Write-up**, in Aditya's own words, with the design understood well enough to defend. By 16 Jan, then two days' margin.
+1. A layout that passes timing, precheck and the gate-level tests (see Layout).
 2. Search the field again before claiming novelty: only five repos were searched, by keyword.
-3. FPGA demo, if there is a board.
+3. **Write-up**, in Aditya's own words, once the design is finished, with the design understood well enough to defend.
+   By 16 Jan, then two days' margin.
 4. Before submitting: make the repo public, enable Pages (the `viewer` job needs it), fill in the submission form.
 
-## Decisions for Aditya
+## Decided by Aditya, 24 Dec
 
-- Solo or team? The organisers strongly recommend teams.
-- Is there an FPGA board to use? Several rivals have hardware results.
-- Is the name, the top module `tt_um_panda_aditya_duet` and the author line right? The top module must be unique.
-- When to make the repo public.
+- Solo entry.
+- The name Duet, the author line "Aditya Panda" and the top module `tt_um_panda_aditya_duet` stay.
+- No FPGA board, so no hardware demo. The write-up should say that everything is simulation, proof and layout.
+- The write-up comes after the design is finished, and so does making the repo public.
