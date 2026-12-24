@@ -6,6 +6,9 @@
     python3 tools/duetasm.py fw/spi_fast.duet -D MODE="cpol cpha" -D IDLE=1
 
 `.def NAME text` gives $NAME a default that -D (or defs=) replaces.
+`.macro name` ... `.end` makes `name` stand for those lines; labels ending in @ are its own each time.
+`.apart` ... `.together` marks code that the parties run each in its own time, so that only the next
+edge brings them back in step: the shared-branch check does not apply in between.
 
 An instruction is  op[.party] operands [+dN] [flags]   with party A, B or all.
 See docs/isa.md.
@@ -29,8 +32,8 @@ class AsmError(Exception):
 def assemble(text, origin=0, defs=None, shared=True):
     """Return (words, labels, listing). shared=False skips check_shared."""
     lines, labels, prog, given = {}, {}, [], dict(defs or {})
-    sub = dict(given)
-    for no, raw in enumerate(text.splitlines(), 1):
+    sub, apart, loose = dict(given), set(), False
+    for no, raw in _expand(text):
         s = raw.split(";")[0].strip()
         if s.startswith(".def "):
             _, name, *rest = s.split(None, 2)
@@ -51,6 +54,11 @@ def assemble(text, origin=0, defs=None, shared=True):
         if tok[0] == ".line":
             lines[tok[1]] = int(tok[2])
             continue
+        if tok[0] in (".apart", ".together"):
+            loose = tok[0] == ".apart"
+            continue
+        if loose:
+            apart.add(len(prog))
         prog.append((no, tok, raw.strip()))
 
     words, listing = [], []
@@ -64,12 +72,40 @@ def assemble(text, origin=0, defs=None, shared=True):
     if origin + len(words) > 1024:
         raise AsmError("program does not fit in 1024 words")
     if shared:
-        for i, why in check_shared(words, origin):
+        for i, why in check_shared(words, origin, apart):
             raise AsmError(f"line {prog[i][0]}: {prog[i][2]!r}: {why}")
     return words, labels, listing
 
 
-def check_shared(words, origin=0):
+def _expand(text):
+    """Numbered source lines with macros put in place."""
+    macros, name, uses = {}, None, 0
+
+    def put(no, raw):
+        nonlocal uses
+        m = re.match(r"\s*((?:\w+:\s*)*)(\w+)\s*$", raw.split(";")[0])
+        if not m or m[2] not in macros:
+            yield no, raw
+            return
+        uses += 1
+        mine = uses
+        yield no, m[1]
+        for line in macros[m[2]]:
+            yield from put(no, re.sub(r"(\w+)@", rf"\1__{mine}", line))
+
+    for no, raw in enumerate(text.splitlines(), 1):
+        tok = raw.split(";")[0].split()
+        if tok[:1] == [".macro"]:
+            name, macros[tok[1]] = tok[1], []
+        elif tok[:1] == [".end"]:
+            name = None
+        elif name:
+            macros[name].append(raw)
+        else:
+            yield from put(no, raw)
+
+
+def check_shared(words, origin=0, apart=()):
     """Can the parties disagree about where they are in the program? Return [(index, reason)].
 
     Each value is shared (every party has the same one) or private. Three rules:
@@ -77,6 +113,7 @@ def check_shared(words, origin=0):
        again before the next shared step: a timed instruction or a halt.
     2. A burst needs a shared bit count in c.
     3. After anc, T is private until the next edge, so nothing may be sampled in between.
+    None of them applies to the instructions in `apart`, but whatever those change is private after.
     """
     n, R = len(words), {i: r for r, i in REG.items()}
 
@@ -169,6 +206,13 @@ def check_shared(words, origin=0):
         i = todo.pop()
         priv = state[i] | extra.get(i, set())
         op = words[i] >> 12
+        if i in apart:
+            for j in succ(i):
+                out = priv | writes(i) | {"t", "f", "b"} | ({"sa", "sb", "sa0"} if op in (4, 8, 11) else set())
+                if j not in state or not out <= state[j]:
+                    state[j] = state.get(j, set()) | out
+                    todo.append(j)
+            continue
         if op == 11 and "c" in priv:
             bad[i] = "the bit count in c is private to one party"
         if op in (4, 5, 8, 11) and "t" in priv:

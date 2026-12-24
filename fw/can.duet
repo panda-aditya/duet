@@ -1,0 +1,159 @@
+; CAN 2.0A (11-bit identifiers). A sends a frame, B receives it and acknowledges, a monitor only listens.
+; d2 = bit start to sample point, d3 = sample point to bit end, d1 = a few clocks (at least 16).
+; d3 has to be at least 120 clocks. For 125 kbit/s at 60 MHz: d1 = 16, d2 = 360, d3 = 120, which samples
+; at 75%. 250 kbit/s works with d2 = 120, d3 = 120, but samples in the middle of the bit.
+;
+; Lines. A drives sof and tx and hears rx: map sof and tx to the transceiver's TXD and rx to its RXD.
+; B and a monitor hear the start of a frame on sof: map sof and rx to RXD, and tx to TXD.
+; Without a transceiver, on one open-drain wire, map all three to it.
+;
+; A's message, MSB first: ID bits 10-9 in the top of the first byte; ID bits 8-1; ID bit 0, RTR, 0, 0 and
+; the 4-bit length; the data bytes. The program adds stuff bits and the CRC, waits for an idle bus,
+; and drops out if another node wins arbitration.
+; B and a monitor receive the same bytes (with ID bits 10-9 at the bottom of the first), then a byte
+; that says how it went: 1 for a good frame, 0 for a bad one.
+; A's fault flag means the frame was not delivered: arbitration lost, no acknowledge or a bus error.
+.line sof 0
+.line tx  1
+.line rx  2
+
+; with y = 1: sets F = 0 if the last five bits on the bus were alike. k = 0x1e
+.macro run
+        add     y sb            ; ...00000 + 1 and ...11111 + 1 are 0 in bits 1 to 4
+        and     y k
+        add     y k
+        cmp     y k
+.end
+
+; one bit: A sends it from o; everyone adds it to sa and to the CRC in x, and does the stuff bit after it
+.macro bit
+        mov.A   y o
+        put.A   tx +d3
+        rel.A   sof
+        get.B   rx +d2          ; sb is the history of the bus
+        crc.A   y k             ; y = o again, unless the bus differs from what A sent
+        cmp.A   y o
+        quit.A                  ; then another node has won, or the bus is broken: listen on
+        ldi     y 0x32
+        ldih    y 0x8b
+        crc     x y
+        ldi     y 1
+        crc     sa y            ; sa = 2 sa + bit (its top bit is 0)
+        run
+        bf      ok@
+        b1      hi@
+        set.A   tx 1 +d3        ; the stuff bit is the opposite of the last one
+        jmp     stuff@
+hi@:    set.A   tx 0 +d3
+stuff@: get.B   rx +d2
+        ldi     y 1
+        run
+        bnf     broken          ; six alike
+ok@:
+.end
+
+        ldi     k 0x1e
+        set.A   tx 1
+next:   ldi     x 0
+        ldi     sa 0
+        ldi     sb 1
+        pull.A
+        anc.A
+.apart                          ; a new sender has to find the bus idle first, whatever others do
+        set.B   tx 1 +d3        ; the end of an acknowledge
+count:  ldi     c 11
+        jmp     look
+busy:   chk     rx 1 +d1        ; when the bus goes high, count bits from there
+        bf      busy
+        jmp     count
+idle:   set.A   tx 1 +d3
+look:   chk     rx 1 +d2
+        bf      busy
+        djnz    idle
+.together
+        edge.A  sof 0 +d1       ; the start bit: everyone takes the time from here
+        ldi     k 0x1e
+        ldi     c 2
+        get.B   rx +d2
+id1:    bit
+        djnz    id1
+        push.A
+        pull.A
+        ldi     sa 0
+        ldi     c 8
+id2:    bit
+        djnz    id2
+        push.A
+        pull.A
+        ldi     sa 0
+        ldi     c 3
+id3:    bit
+        djnz    id3
+        bsa1    other           ; 29-bit identifier
+        ldi     c 5
+        ldi     y 2
+        and     y sa
+        add     y k
+        cmp     y k
+        bf      remote
+len:    bit
+        djnz    len
+        push.A
+        ldi     c 15
+        and     c sa
+        add     c c
+        add     c c
+        add     c c             ; data bits
+        mov     y c
+        add     y k
+        cmp     y k
+        bnf     check
+byte:   pull.A
+data:   bit
+        djnz    more
+        push.A
+        jmp     check
+more:   ldi     y 7
+        and     y c
+        add     y k
+        cmp     y k
+        bf      data
+        push.A
+        ldi     sa 0
+        jmp     byte
+
+remote: bit                     ; no data, whatever length it asks for
+        djnz    remote
+        push.A
+check:  mov.A   o x
+        ldi     c 15
+crc:    bit
+        djnz    crc
+        set.A   tx 1 +d3        ; CRC delimiter
+        chk     rx 1 +d2
+        ldi     y 0
+        ldi     sa 0
+        cmp     x y             ; the CRC of a message and its own CRC is 0
+        bf      broken
+        set.B   tx 0 +d3        ; acknowledge
+        chk     rx 0 +d2
+        bnf     acked
+        fault.A
+acked:  ldi     sa 1
+        push.A
+        jmp     tail
+
+broken: fault
+other:  ldi     sa 0
+        push.A
+        set.A   tx 1
+tail:   bA      done            ; a sender that saw its frame through
+        blast   gone
+        clr
+        bnotA   next            ; receivers
+drop:   pull.A                  ; the frame was lost: so is the rest of its message
+        bnlast  drop
+gone:   clr
+        fault.A
+done:   clr
+        jmp     next

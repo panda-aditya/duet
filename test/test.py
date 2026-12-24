@@ -447,6 +447,70 @@ async def words_of_any_length(dut):
         await b.clean(0, 2)
 
 
+CAN_250K, CAN_125K = (16, 120, 120), (16, 360, 120)              # guard, start to sample, sample to end
+
+
+def can_heard(ident, data=(), remote=None, good=1):
+    """What a receiver tells the host about a frame."""
+    m = [w & 255 for w in can_message(ident, data, remote)]
+    return [(0, m[0] >> 6)] + [(0, x) for x in m[1:]] + [(0, good)]
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_sender(dut):
+    """Through a transceiver to a reference node, 0.1% fast: long runs, 8 bytes, a request. Then nobody is there."""
+    assert can_crc([int(x) for c in b"123456789" for x in f"{c:08b}"]) == [int(x) for x in f"{0x059E:015b}"]
+    b = await bench(dut); await b.load("can")
+    node = CanNode(None, 239.76); b.devices.append(CanTransceiver(0, 1, node))
+    await b.run(2, MONITOR, [1, 0, 1], CAN_250K); await b.run(0, A, [0, 0, 1], CAN_250K)
+    frames = [(0x000, bytes(2)), (0x7FF, b"\xff\xff\x00"), (0x2A5, b"\x11\x22\x3c\x44\x55\x66\x77\x88")]
+    heard = [x for f in frames for x in can_heard(*f)] + can_heard(0x123, remote=5)
+    got = await b.talk({0: [w for f in frames for w in can_message(*f)] + can_message(0x123, remote=5)},
+                       {2: len(heard)}, limit=4000)
+    assert got[2] == heard, got
+    assert node.log == [(i, d, True) for i, d in frames] + [(0x123, 5, True)], node.log
+    await b.clean(0, 2)
+    node.ack = False
+    await b.talk({0: can_message(0x55, b"\x01")}, {2: 5}, limit=2000)
+    await b.clocks(1000); assert (await b.read(STATUS, 1, 0))[0] & FAULT
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_receiver(dut):
+    """From a reference node, 0.1% slow. A frame with a wrong CRC is reported and not acknowledged."""
+    b = await bench(dut); await b.load("can")
+    frames = [(0x000, bytes(3)), (0x456, b"\xde\xad\xbe\xef\x00\xff\x0f\xf8"), (0x7F0, 8)]
+    node = CanNode(None, 240.24); b.devices.append(CanTransceiver(0, 1, node))
+    await b.run(0, B, [1, 0, 1], CAN_250K); await b.clocks(12 * 240); node.queue += frames
+    heard = [x for i, d in frames[:2] for x in can_heard(i, d)] + can_heard(0x7F0, remote=8)
+    got = await b.talk({}, {0: len(heard)}, limit=4000); assert got[0] == heard, got
+    await b.clocks(1000); assert node.log == ["sent"] * 3; await b.clean(0)
+    node.spoil = True; node.queue.append((0x111, b"\x42"))
+    got = await b.talk({}, {0: 5}, limit=2000); assert got[0] == can_heard(0x111, b"\x42", good=0), got
+    await b.clocks(1000); assert node.log[3:] == ["no ack"]
+    assert (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def can_arbitration(dut):
+    """125 kbit/s, one open-drain wire. While a frame is on it two senders get theirs ready and then start
+    together. The lower identifier wins, unharmed. When that is not Duet its host is told, and sends again."""
+    b = await bench(dut); await b.load("can")
+    for t, role in ((2, MONITOR), (1, B), (0, A)): await b.run(t, role, [0, 0, 0], CAN_125K, od=7)
+    node = CanNode(0, 480); b.devices.append(node); await b.clocks(12 * 480)
+    node.queue += [(0x400, b""), (0x300, b"\x07")]
+    await b.clocks(10 * 480)
+    got = await b.talk({0: can_message(0x2FF, b"\x66") + can_message(0x301, b"\x01\x02\x03\x04\x05")},
+                       {1: 14, 2: 14}, limit=4000)
+    assert got[1] == got[2] == can_heard(0x400) + can_heard(0x2FF, b"\x66") + can_heard(0x300, b"\x07"), got
+    await b.clocks(1000); assert node.log == ["sent", "lost", (0x2FF, b"\x66", True), "sent"], node.log
+    assert (await b.read(STATUS, 1, 0))[0] & (FAULT | LATE | OVF) == FAULT
+    await b.write(STATUS, [0], 0)
+    got = await b.talk({0: can_message(0x301, b"\x01")}, {1: 5, 2: 5}, limit=2000)
+    assert got[1] == got[2] == can_heard(0x301, b"\x01"), got
+    await b.clocks(1000); await b.clean(0, 1, 2)
+
+
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def onewire_controller(dut):
     """READ ROM from a reference device, watched by a monitor; then again with nobody there."""
