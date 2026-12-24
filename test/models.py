@@ -442,6 +442,96 @@ class ShiftRegister:
         self.prev = sck, cs
 
 
+def can_crc(bits):
+    """CRC-15/CAN: x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1, by long division."""
+    r = bits + [0] * 15
+    for i in range(len(bits)):
+        if r[i]:
+            for k in (0, 1, 5, 7, 8, 11, 12, 15): r[i + k] ^= 1
+    return r[-15:]
+
+
+class CanNode:
+    """A CAN 2.0A node: sends its queue of (id, data or number of bytes to request), acknowledges and logs
+    what it hears. On one open-drain wire, or behind a CanTransceiver. Bit time in clocks, any fraction."""
+    def __init__(self, pin, bit, queue=(), ack=True, spoil=False):
+        self.pin, self.bit, self.queue, self.ack, self.spoil = pin, bit, list(queue), ack, spoil
+        self.out, self.next, self.prev, self.phase, self.sampled, self.log = 1, 1, 1, 0, False, []
+        self.quiet = 0
+        self.script = self.run(); next(self.script)
+
+    def level(self, bus):
+        """One clock: the bus level now; returns what this node puts there."""
+        self.phase += 1
+        fell, self.prev = self.prev and not bus, bus
+        if fell and self.out:                                     # synchronise to the others' falling edges
+            if self.sampled: self.out, self.sampled = self.next, False
+            self.phase = 0
+        if not self.sampled and self.phase >= 0.75 * self.bit: self.sampled = True; self.script.send(bus)
+        if self.phase >= self.bit: self.phase -= self.bit; self.sampled = False; self.out = self.next
+        return self.out
+
+    def step(self, n, pads, drive):
+        if not self.level(pads >> self.pin & 1): drive(self.pin, 0)
+
+    def bits(self, ident, data):
+        rtr = isinstance(data, int); n = data if rtr else len(data)
+        b = [0] + [ident >> i & 1 for i in range(10, -1, -1)] + [int(rtr), 0, 0] + [n >> i & 1 for i in (3, 2, 1, 0)]
+        for x in () if rtr else data: b += [x >> i & 1 for i in range(7, -1, -1)]
+        b += can_crc(b)
+        if self.spoil: b[-1] ^= 1
+        wire = []
+        for x in b:
+            wire.append(x)
+            if len(wire) >= 5 and len(set(wire[-5:])) == 1: wire.append(1 - x)
+        return wire
+
+    def run(self):
+        while True:
+            mine = bool(self.queue) and self.quiet >= 11
+            self.next = 0 if mine else 1
+            b = yield
+            self.next = 1
+            if b: self.quiet += 1; continue
+            ready, self.quiet = self.quiet >= 11, 0
+            if ready: yield from self.frame(self.bits(*self.queue[0]) if mine else None)
+
+    def frame(self, tx):
+        raw, got, need = [0], [0], None
+        while True:
+            if len(got) == 19:
+                n = got[15] * 8 + got[16] * 4 + got[17] * 2 + got[18]
+                need = 34 if got[12] else 34 + 8 * min(n, 8)
+            stuff = len(raw) >= 5 and len(set(raw[-5:])) == 1
+            if len(got) == need and not stuff: break
+            self.next = tx[len(raw)] if tx else 1
+            b = yield
+            if tx and b != tx[len(raw)]:
+                if b or len(got) > 12: self.next = 1; self.log.append("bit error"); return
+                tx = None; self.log.append("lost")
+            if stuff and b == raw[-1]: self.next = 1; self.log.append("stuff error"); return
+            if not stuff: got.append(b)
+            raw.append(b)
+        good = can_crc(got[:-15]) == got[-15:]
+        self.next = 1; yield
+        self.next = int(tx is not None or not good or not self.ack); acked = not (yield)
+        self.next = 1
+        if tx: self.log.append("sent" if acked else "no ack"); self.queue.pop(0); return
+        ident = int("".join(map(str, got[1:12])), 2)
+        self.log.append((ident, n if got[12] else bytes(pack(got[19:-15])), good))
+
+
+class CanTransceiver:
+    """Joins a TXD and an RXD pin to a bus with other nodes on it."""
+    def __init__(self, txd, rxd, *nodes):
+        self.txd, self.rxd, self.nodes, self.bus = txd, rxd, nodes, 1
+
+    def step(self, n, pads, drive):
+        own = pads >> self.txd & 1
+        self.bus = min([own] + [x.level(self.bus) for x in self.nodes])
+        drive(self.rxd, self.bus)
+
+
 class Recorder:
     """Every pad change on the chosen pins, with its clock number."""
     def __init__(self, mask):

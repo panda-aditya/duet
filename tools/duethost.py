@@ -21,5 +21,11 @@ def pinmap(*lines):
     return sum(p << 4 * i for i, p in enumerate(lines))
 
 
+def can_message(ident, data=(), remote=None):
+    """A frame for fw/can.duet: an 11-bit identifier and up to 8 bytes, or a remote request for n bytes."""
+    n = len(data) if remote is None else remote
+    return message([ident >> 9 << 6, ident >> 1 & 255, (ident & 1) << 7 | (remote is not None) << 6 | n, *data])
+
+
 def message(data, end=LAST):
     return [b | (end if i == len(data) - 1 else 0) for i, b in enumerate(data)]

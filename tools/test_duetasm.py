@@ -23,6 +23,19 @@ class Shared(unittest.TestCase):
             with self.subTest(f.name):
                 assemble(f.read_text())
 
+    def test_macro(self):
+        text = ".macro tick\nw@: chk d 1 +d1 ; wait\n bf w@\n.end\n edge.A ck 1\ntwo: tick\n tick\n jmp two\n"
+        self.assertEqual(assemble(LINES + text)[0], assemble(LINES + """ edge.A ck 1
+            two: a: chk d 1 +d1\n bf a\n b: chk d 1 +d1\n bf b\n jmp two""")[0])
+
+    def test_apart(self):
+        # each party looks for an idle line in its own time, then the edge brings them together
+        idle = "s: pull.A\n anc.A\n{}w: chk d 1 +d1\n bf w\n{} edge.A ck 1\n get.A d\n b1 s\n edge.A ck 0\n jmp s"
+        self.bad(idle.format("", ""), "private since anc")
+        self.ok(idle.format(".apart\n", ".together\n"))
+        self.bad("s: edge.A ck 1\n.apart\n ldi c 3\n chk d 1\n.together\n edge.A ck 0\nl: get.A d +d1\n djnz l\n jmp s",
+                 "only one party")
+
     def test_private_branches(self):
         # only the sender knows which byte is its last, so the others would take the wrong path
         for br in ("blast", "bnlast", "bA", "bnotA"):
