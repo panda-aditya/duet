@@ -15,3 +15,4 @@ The competition allows AI tools and asks entrants to describe their use.
   most of them. The tests for hardware bugs were also run on the old hardware to see them fail.
 - 24 Dec 2026, second audit: the same model checked the fixes and reported 24 further points, most of them corner cases, four of them
   about what the proofs claimed, and 7 slips in the docs. Claude worked through them in the same way. HANDOFF.md lists what was left.
+- 24 Dec 2026, last: with the hardware frozen, Claude wrote the WS2812 and DALI programs, their reference devices and tests.

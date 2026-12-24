@@ -1030,3 +1030,104 @@ async def swd_target(dut):
     while not dev.done: await b.clocks(200)
     assert dev.got == [(7, None, None)] and (await b.read(RX, 1, 0))[0] >> 15 == 0, dev.got
     await b.clean(0)
+
+
+# ---- protocols that the hardware was not designed for: written after it was frozen ---------------------------
+
+WS_D = (24, 12, 3000)                                             # 0.4, 0.2 and 50 us
+
+
+def msb_bits(data): return [b >> i & 1 for b in data for i in range(7, -1, -1)]
+
+
+@cocotb.test(timeout_time=4, timeout_unit="ms")
+async def ws2812_controller(dut):
+    """Two refreshes of a strip that checks each pulse against the datasheet. A monitor reads them too."""
+    b = await bench(dut); await b.load("ws2812")
+    dev = Ws2812Strip(0, 60); b.devices.append(dev)
+    await b.run(2, MONITOR, [0], WS_D); await b.run(0, A, [0], WS_D); await b.clocks(100)
+    one, two = [0xFF, 0x00, 0xA5, 0x3C, 0x81, 0x7E], [0x00, 0x01, 0x80]
+    await b.write(TX, message(one)[:4], 0); await b.send(0, message(one)[4:] + message(two))
+    got = {2: await b.recv(2, 9)}
+    await b.clocks(7000)
+    assert dev.refreshes == [one, two] and not dev.errors, (dev.refreshes, dev.errors)
+    dut._log.info(f"longest low inside a refresh: {dev.longest:.2f} us")
+    assert dev.longest < 5
+    assert [w for _, w in got[2]] == one + two
+    await b.clean(0, 2)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def ws2812_listeners(dut):
+    """B and a monitor read outside controllers at both ends of the datasheet's tolerance."""
+    b = await bench(dut); await b.load("ws2812"); rnd = random.Random(5)
+    for zero, one, period in ((0.25, 0.65, 1.2), (0.4, 0.8, 1.25), (0.55, 0.95, 1.4)):
+        frames = [[rnd.getrandbits(8) for _ in range(n)] for n in (3, 3)]
+        dev = Ws2812Sender(0, 60, [msb_bits(f) for f in frames], b.n + 4000, zero, one, period); b.devices[:] = [dev]
+        await b.clocks(10)
+        await b.run(0, B, [0], WS_D); await b.run(1, MONITOR, [0], WS_D)
+        got = await b.talk({}, {0: 6, 1: 6})
+        while not dev.done: await b.clocks(200)
+        assert got == {t: [(0, x) for f in frames for x in f] for t in (0, 1)}, (zero, got, frames)
+        await b.clean(0, 1)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def ws2812_broken_refresh(dut):
+    """A refresh that stops inside a byte is a fault, and the next one is read from its first bit."""
+    b = await bench(dut); await b.load("ws2812")
+    dev = Ws2812Sender(0, 60, [msb_bits([0x5A])[:5], msb_bits([0xC3])], b.n + 4000); b.devices.append(dev)
+    await b.clocks(10); await b.run(0, B, [0], WS_D)
+    assert (await b.talk({}, {0: 1}))[0] == [(0, 0xC3)]
+    s = (await b.read(STATUS, 1, 0))[0]
+    assert s & FAULT and not s & (LATE | OVF)
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def dali_controller(dut):
+    """At the real 1200 bit/s: a command, the answer of a device, and what a monitor and a listener make of both."""
+    b = await bench(dut); await b.load("dali"); te = 25000; d = (te // 2, te, 0)
+    dev = DaliNode(0, te, [(0, [0x6B])], b.n + 55 * te); b.devices.append(dev)      # answers 13 half bits later
+    for t, role in ((1, B), (2, MONITOR), (0, A)): await b.run(t, role, [0], d, od=1)
+    await b.write(TX, message([0xA3, 0x90]), 0)
+    while not dev.done: await b.clocks(5000)
+    await b.clocks(3 * te)
+    assert dev.heard == [[0xA3, 0x90], [0x6B]] and not dev.errors, (dev.heard, dev.errors)
+    for t in (1, 2): assert await b.recv(t, 3) == [(0, 0xA3), (0, 0x90), (0, 0x6B)]
+    await b.clean(0, 1, 2)
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def dali_device(dut):
+    """A device of two threads, one that listens and one that answers. The controller's clock is up to 10% off.
+    Ten times the real speed, to keep the simulation short."""
+    b = await bench(dut); await b.load("dali"); te = 2500; d = (te // 2, te, 0)
+    for off in (0.9, 1.0, 1.1):
+        dev = DaliNode(0, round(te * off), [(4, [0xFE, 0x01]), (30, [0x55, 0xAA])], b.n + 2000, te); b.devices[:] = [dev]
+        await b.run(0, B, [0], d, od=1); await b.run(1, A, [0], d, od=1)
+        assert await b.recv(0, 2, 400) == [(0, 0xFE), (0, 0x01)], off
+        await b.clocks(8 * te)
+        await b.write(TX, message([0x96]), 1)
+        assert await b.recv(0, 1, 400) == [(0, 0x96)], off
+        assert await b.recv(0, 2, 400) == [(0, 0x55), (0, 0xAA)], off
+        while not dev.done: await b.clocks(200)
+        assert dev.heard == [[0xFE, 0x01], [0x96], [0x55, 0xAA]] and not dev.errors, (off, dev.heard, dev.errors)
+        await b.clean(0, 1)
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def dali_broken_frame(dut):
+    """A frame that stops inside a byte is a fault. The next one is read from its start."""
+    b = await bench(dut); await b.load("dali"); te = 2500
+    dev = DaliNode(0, te, [(10, [0x42, 0x17])], b.n + 25000); b.devices.append(dev)
+    await b.run(0, B, [0], (te // 2, te, 0), od=1)
+
+    class Stub(Script):                                           # a start bit and three bits: 1 0 1
+        def run(self):
+            for half in (0, 1, 0, 1, 1, 0, 0, 1):
+                self.out[0] = None if half else 0; yield from self.wait(te)
+            self.out[0] = None
+    b.devices.append(Stub([0], b.n + 500))
+    assert await b.recv(0, 2, 400) == [(0, 0x42), (0, 0x17)]
+    s = (await b.read(STATUS, 1, 0))[0]
+    assert s & FAULT and not s & (LATE | OVF)

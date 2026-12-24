@@ -1,0 +1,57 @@
+; DALI frames (IEC 62386, 1200 bit/s Manchester): a start bit, whole bytes, two stop bits of silence.
+; A sends, B and a monitor listen. d1 = a quarter of a bit (208 us, 12500 clocks), d2 = half a bit.
+; A controller sends 2 bytes. A device that answers with 1 byte is a second thread with the role of A.
+; The bus idles high and a 0 wins: open drain (od = 1) without a transceiver.
+; A 1 rises in the middle of the bit, a 0 falls there. Everyone takes the time from each of those edges.
+.line bus 0
+
+        set.A   bus 1
+        ldi     x 8
+        ldi     y 0xff
+        ldih    y 0xff
+.apart
+frame:  clr
+        ldi     c 8
+        pull.A
+        xor.A   o y             ; the first half of a bit is its opposite
+        anc.A
+        edge.A  bus 0
+        chk     bus 0 +d1
+        bf      frame           ; only a glitch
+        bnotA   start
+        chk     bus 0 +d1
+start:  edge.A  bus 1 to=d2
+        bf      bad
+        chk     bus 1 +d1
+        bf      bad
+bit:    put.A   bus +d1         ; first half
+        chk     bus 1 +d1
+        bf      one
+        bnotA   zero
+        chk     bus 1 +d1
+zero:   edge.A  bus 0 to=d2
+        bnf     mid
+        cmp     c x             ; no edge: these are the stop bits, after a whole byte
+        bnf     frame
+bad:    fault
+high:   chk     bus 1           ; wait for the bus to go idle
+        bf      high
+        jmp     frame
+one:    bnotA   rise
+        chk     bus 0 +d1
+rise:   edge.A  bus 1 to=d2
+        bf      bad
+mid:    get.A   bus +d1         ; second half: the bit itself
+        djnz    bit
+        push.A
+        ldi     c 8
+        blast   stop
+        pull.A
+        xor.A   o y
+        jmp     bit
+stop:   set.A   bus 1 +d1
+        chk     bus 1 +d2       ; two stop bits
+        chk     bus 1 +d2
+        chk     bus 1 +d2
+        chk     bus 1 +d2
+        jmp     frame

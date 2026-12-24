@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=53 PASS=53; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=59 PASS=59; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -47,6 +47,19 @@ That was a keyword search of five repos, not of the whole field. Search again be
 | The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
 
 CI runs the tests on every push. `gh workflow run formal` runs the proofs, about half an hour.
+
+## Protocols nobody planned for
+
+The brief's real test. On 24 Dec, with `src/` frozen (tree `fde2706`), two protocols were added that share neither clocking
+nor coding with the others: WS2812 (the pulse width is the bit) and DALI (Manchester, 1200 bit/s). Both work as sender, listener and
+monitor without a change to the hardware or the assembler: tests `ws2812_*` and `dali_*`. What it showed:
+
+- Both end a frame with silence. The assembler can't follow parties past a timeout, so these programs run in `.apart`: `LATE` still
+  guards their timing, but the shared-branch check doesn't cover them.
+- A WS2812 listener needs 1.2 us per bit. A pulse missed at a byte boundary raises no `LATE`; the check at the end of the frame
+  gives `FAULT`.
+- docs/isa.md did not say that `pull` fills both halves of `o`. It does now.
+- The same author wrote these programs and the chip. Somebody else writing one from docs/isa.md alone would be a better test.
 
 ## Layout
 

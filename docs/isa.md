@@ -41,7 +41,7 @@ Lines are logical (0-3); the host maps each to a physical line.
 | `get.P line [+d] [lsb]` | **all parties** sample the line at T into the stream of P (`sa` or `sb`) and into `bit` | same |
 | `chk line v [+d]` | **all parties**: F = (line at T is not `v`) | same |
 | `offer.P l1=v1 l2=v2` or `l2~` | chooses: F = "my message has ended" | waits for whichever happens first; F=0 for the first, 1 for the second. `l2~` means "l2 differs from the last sampled bit" |
-| `pull.P [nb]` | takes a byte from the host queue into `o`, waiting unless `nb`; with `nb`, F = "there was nothing". After the last byte it yields all 0 (all 1 if tagged restart) and marks the message ended | nothing |
+| `pull.P [nb]` | takes a byte from the host queue into both halves of `o`, waiting unless `nb`; with `nb`, F = "there was nothing". After the last byte it yields all 0 (all 1 if tagged restart) and marks the message ended | nothing |
 | `push.P [hi]` | nothing | passes the byte received from P to the host |
 | `anc.P` | T = max(T, now + 8) | nothing |
 | `quit.P` | if F, let go of all pins and carry on as a monitor, without `push`, until `clr` | nothing |
@@ -85,7 +85,7 @@ makes the edge knows nothing of the timeout. It also refuses
 | `.line name n` | names logical line n |
 | `.def NAME text` | `$NAME` stands for the text, unless the command line gives another (`-D NAME=text`) |
 | `.macro name` ... `.end` | `name` on a line of its own stands for these lines. A label ending in `@` is new each time |
-| `.apart` ... `.together` | the parties run this part each in its own time, for example to find an idle bus, and the next edge brings them back in step. The rule above does not apply inside |
+| `.apart` ... `.together` | the parties run this part each in its own time, for example to find an idle bus, and the next edge brings them back in step. The rule above does not apply inside. A frame that ends with silence instead of an edge needs this too: fw/ws2812.duet and fw/dali.duet |
 
 ## Encoding
 

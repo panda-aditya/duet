@@ -1,0 +1,41 @@
+; WS2812 LED data, 800 kbit/s: the width of each pulse is the bit. A drives the LEDs; B and a monitor listen.
+; d1 = 0.4 us, d2 = 0.2 us, d3 = 50 us. A message is one refresh: 3 bytes (G, R, B) for each LED.
+; Listeners need 1.2 us per bit: the first pulse of a byte that comes sooner may be missed, a FAULT at the end.
+; A frame ends with silence, not with an edge, so the parties leave the shared timeline there: .apart.
+.line dq 0
+
+        set.A   dq 0
+        ldi     x 8
+.apart
+rest:   chk     dq 0            ; until A drives it, the line may float high
+        bf      rest
+frame:  clr
+        ldi     c 8
+        pull.A
+        anc.A
+        edge.A  dq 1
+bit:    put.A   dq +d1          ; a 0 falls after 0.4 us
+        get.A   dq +d2
+        set.A   dq 0 +d2        ; a 1 after 0.8 us
+        djnz    more
+        push.A
+        ldi     c 8
+        bnotA   rise            ; the line has been low for a while by now
+        blast   latch
+        pull.A
+        jmp     pace
+more:   bA      pace
+fall:   chk     dq 0            ; an outside sender may be slower to let go
+        bf      fall
+rise:   edge.A  dq 1 to=d3
+        bnf     bit
+        cmp     c x             ; silence: the frame should end with a whole byte
+        bnf     frame
+        fault
+        jmp     frame
+pace:   anc.A
+        edge.A  dq 1
+        jmp     bit
+latch:  chk     dq 0 +d3
+        chk     dq 0 +d3
+        jmp     frame
