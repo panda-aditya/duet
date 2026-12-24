@@ -283,6 +283,86 @@ class OneWireMaster(Script):
         yield from self.reset()
 
 
+class Ws2812Strip:
+    """LEDs that judge every pulse by the datasheet: 0.4 or 0.8 us high, each within 0.15. 50 us low ends a refresh."""
+    def __init__(self, pin, us):
+        self.pin, self.us, self.prev, self.since = pin, us, 0, None
+        self.bits, self.refreshes, self.errors, self.longest = [], [], [], 0
+
+    def step(self, n, pads, drive):
+        v = pads >> self.pin & 1
+        if self.since is None:                                    # wait for the line to go quiet first
+            if not v: self.since = n
+            return
+        width = (n - self.since) / self.us
+        if v != self.prev:
+            if self.prev:
+                if 0.25 <= width <= 0.55: self.bits.append(0)
+                elif 0.65 <= width <= 0.95: self.bits.append(1)
+                else: self.errors.append(width)
+            elif self.bits: self.longest = max(self.longest, width)
+            self.prev, self.since = v, n
+        elif not v and width >= 50 and self.bits:
+            self.refreshes.append(pack(self.bits)); self.bits = []
+
+
+class Ws2812Sender(Script):
+    """Any controller: `zero` and `one` us high, `period` us per bit. Each item is a list of bits."""
+    def __init__(self, pin, us, refreshes, start, zero=0.4, one=0.8, period=1.25):
+        self.us, self.refreshes, self.high, self.period = us, refreshes, (zero, one), period
+        super().__init__([pin], start); self.out[0] = 0
+
+    def run(self):
+        for bits in self.refreshes:
+            for bit in bits:
+                h = round(self.high[bit] * self.us)
+                self.out[0] = 1; yield from self.wait(h)
+                self.out[0] = 0; yield from self.wait(round(self.period * self.us) - h)
+            yield from self.wait(60 * self.us)
+
+
+class DaliNode(Script):
+    """Sends (gap, bytes) frames, each `gap` half bits after the last, and hears everything on the bus. `te`: clocks
+    in half a bit; what it hears is measured by the start bit, within 12% of `nominal`. A 1 is low then high. Two idle bits end a frame, so nothing may start within 4 half bits."""
+    def __init__(self, pin, te, frames, start, nominal=None):
+        self.te, self.frames, self.pin, self.nominal, self.hear_te = te, frames, pin, nominal or te, te
+        self.t0, self.halves, self.heard, self.errors, self.ended, self.last = None, [], [], [], None, 1
+        super().__init__([pin], start)
+
+    def run(self):
+        for gap, data in self.frames:
+            yield from self.wait(gap * self.te)
+            for bit in [1] + [b >> i & 1 for b in data for i in range(7, -1, -1)]:
+                for half in (0, 1) if bit else (1, 0):
+                    self.out[0] = None if half else 0             # open drain
+                    yield from self.wait(self.te)
+            self.out[0] = None
+            yield from self.wait(4 * self.te)
+
+    def step(self, n, pads, drive):
+        v = pads >> self.pin & 1
+        if self.t0 is None:
+            if self.last and not v:
+                if self.ended and n - self.ended < 3.5 * self.nominal: self.errors.append("stop bits cut short")
+                self.t0, self.halves, self.hear_te = n, [], None
+        elif self.hear_te is None:                                # the first half of the start bit is always low
+            if v:
+                self.hear_te, self.halves = n - self.t0, [0]
+                if abs(self.hear_te / self.nominal - 1) > 0.12: self.errors.append(("speed", self.hear_te))
+        elif n - self.t0 >= (len(self.halves) + 0.5) * self.hear_te:
+            self.halves.append(v)
+            if len(self.halves) % 2 == 0:
+                pair = tuple(self.halves[-2:])
+                if pair == (0, 0): self.errors.append("no edge")
+                if pair == (1, 1):
+                    bits = [b for _, b in zip(self.halves[:-2:2], self.halves[1:-2:2])]
+                    if bits[:1] != [1] or len(bits) % 8 != 1: self.errors.append(bits)
+                    self.heard.append(pack(bits[1:]))
+                    self.ended, self.t0 = self.t0 + (len(self.halves) - 2) * self.hear_te, None
+        self.last = v
+        super().step(n, pads, drive)
+
+
 class Ps2Host:
     """Reads on the falling clock; checks start, odd parity and stop. Holds the clock low during `inhibit`,
     a list of (from, to) in clocks, and forgets the byte that was on its way."""

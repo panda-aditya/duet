@@ -39,10 +39,12 @@ the transmit queue with the last one tagged. `test/test.py` does this for every 
 
 ## External hardware
 
-I2C, 1-Wire and PS/2 need pull-ups, and CAN a transceiver with a pull-up on TXD.
+The pins are 3.3 V and digital. I2C, 1-Wire and PS/2 need pull-ups, and CAN a transceiver with a pull-up on TXD. DALI needs its
+16 V bus interface, and WS2812 LEDs run at 5 V may need a level shifter.
 
 **Clock.** Threads that talk to each other over a pin rely on a signal going out through the pad and back in
 within one clock period. At 60 MHz that is 16.7 ns. If the parties disagree by a clock (`LATE`, or wrong data at
 the highest speeds) lower the clock and scale the offsets. Threads that only talk to outside devices don't need this.
+Tiny Tapeout estimates 10 ns for the way through pads and multiplexer; nobody has measured it on this process yet.
 
-The program memory is lost when the design is deselected.
+Deselecting the design switches it off: the program and all registers are lost. After selecting it, reset it and load the program again.
