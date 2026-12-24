@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=31 PASS=31; a few minutes, CAN is slow to simulate
+make -C test                # expect TESTS=46 PASS=46; a few minutes, CAN is slow to simulate
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -40,10 +40,10 @@ That was a keyword search of five repos, not of the whole field. Search again be
 | Each program agrees with independent Python devices, on the side of A and on the side of B | same |
 | SPI at 10 MHz as controller and between threads, 7.5 MHz against an outside controller | tests `spi_fast_*` |
 | CAN: stuffing, CRC, acknowledge, arbitration won and lost, requests; 125 and 250 kbit/s, nodes 0.1% off | tests `can_*` |
-| **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, pin or queue of thread 0 | `cd formal && sby -f isolation.sby` |
-| **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F, or one is `LATE`. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk) |
+| **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
+| **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F, or one is `LATE`; and pin, time and sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
 | The same for all of those and for offers and bursts of 1-3 bits, by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
-| The proofs notice bugs: 13 of 13 planted ones are caught | `formal/mutants.sh` |
+| The checks notice bugs: 16 of 16 planted ones give a counterexample | `formal/mutants.sh` |
 | The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
 
 CI runs the tests on every push. `gh workflow run formal` runs the proofs, about half an hour.
@@ -64,19 +64,32 @@ CI runs the tests on every push. `gh workflow run formal` runs the proofs, about
 - **SWD samples B's bits on the falling edge**, not the rising one that changes them.
 - Density 40% and synthesis for area: at 60%, and with synthesis for speed, Metal3 is too full to route.
 
+- **Audit, 24 Dec.** An independent review of the whole project gave 31 findings. Fixed in hardware: monitors
+  and parties that quit could drive pins; offsets on a T far ahead or far behind fired at the wrong time without `LATE`;
+  LSB-first streams returned the wrong byte; a full transmit queue lost words silently; reset release was not synchronised;
+  a long pause could stall a stream; a status clear could swallow a new error. Tests in the section "corners of the
+  hardware" in test/test.py cover all but the last and the reset. Fixed in the assembler: four ways for
+  parties to part unnoticed. Fixed in the programs: everything but the points marked (audit) below.
+
 ## Known limits
 
 1. SPI at 10 MHz is the ceiling at 60 MHz. No USB or Ethernet: they need line coding and faster sampling.
 2. Lockstep is proved per step and within bounds (offsets up to 6 clocks, start times within 8). That a whole program stays
-   in step follows by induction, on paper, from the assembler's check.
+   in step is an argument from there, on paper, resting on the assembler's checks. Timeouts, `stream` and queues are only
+   tested. (audit)
 3. A burst reached after its clock's second edge goes wrong without `LATE`. Programs must leave time (docs/isa.md).
 4. CAN: no 29-bit identifiers, no error frames, and it only synchronises at the start of a frame, so nodes must agree
-   within about 0.1%. At 250 kbit/s it samples mid-bit.
-5. PS/2: keyboard to host only. SWD: no multi-drop. JTAG: whole bytes.
-6. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
-7. If IHP's cell models show X on every flop under Icarus 12, it is the `delayed_*` nets in their timing checks, not the design.
+   within about 0.1%. At 250 kbit/s it samples mid-bit. A sender never acknowledges the frame it lost to: a complete
+   node is an A and a B thread on the same pins. (audit)
+5. JTAG, device side: plays back the bits it is given on every clock. It has no TAP state machine, so it drives TDO outside
+   the shift states too, and must be the only device on the line. (audit) Whole bytes only.
+6. PS/2: keyboard to host only. SWD: no multi-drop; the JTAG-to-SWD sequence has to be sent with jtag.duet.
+7. Threads that talk to each other over a pin need the signal to go out and back in within one clock. See "Clock" in
+   docs/info.md. (audit)
+8. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
+9. If IHP's cell models show X on every flop under Icarus 12, it is the `delayed_*` nets in their timing checks, not the design.
    A copy with those nets renamed and the specify blocks removed works. Newer Icarus may not need it.
-8. No FPGA run. Nothing measured on hardware.
+10. No FPGA run. Nothing measured on hardware.
 
 ## Next steps
 

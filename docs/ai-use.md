@@ -10,3 +10,6 @@ The competition allows AI tools and asks entrants to describe their use.
   PS/2, JTAG, SWD and odd-length words, and the layout settings with the IR-drop step. The idea behind that step came from
   other entrants' public reports, credited in its source. Tests that failed were traced to a cause before anything changed;
   some causes were in the design, some in the programs, and some in the reference devices.
+- 24 Dec 2026, audit: at Aditya's request a second model, GPT-6.3 Astra, reviewed the whole repository read-only and
+  reported 31 findings. Claude checked each against the code, fixed the ones listed in HANDOFF.md and wrote a test for
+  most of them. The tests for hardware bugs were also run on the old hardware to see them fail.
