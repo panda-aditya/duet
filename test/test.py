@@ -74,6 +74,7 @@ class Bench:
         return words
 
     async def run(self, t, role, pins, d=(0, 0, 0), k=0, od=0, pc=0):
+        await self.write(CFG, [0], t, CTRL)       # stop it first, or it runs on from the new pc at once
         await self.write(CFG, [pc, pinmap(*pins), *d, k], t, PC)
         await self.write(CFG, [ctrl(role, od)], t, CTRL)
 
@@ -140,6 +141,7 @@ async def uart_from_outside(dut):
     b = await bench(dut); await b.load("uart")
     data = [0x31, 0x80, 0xFE]
     await b.run(0, B, [0], UART_D); await b.run(1, B, [1], UART_D)
+    await b.clocks(40)                            # both must be listening before the first start bit
     b.devices += [Uart(0, UART_BIT * 0.97, data), Uart(1, UART_BIT * 1.03, data)]
     for t in (0, 1): assert await b.recv(t, 3) == [(0, x) for x in data]
     await b.clean(0, 1)
@@ -160,11 +162,13 @@ async def spi_controller(dut):
 @cocotb.test(timeout_time=4, timeout_unit="ms")
 async def spi_target(dut):
     b = await bench(dut); await b.load("spi")
-    await b.run(0, B, [4, 5, 6, 7], SPI_D)
-    await b.write(TX, [0xB4, 0x2D], 0)
-    dev = SpiController(4, 5, 6, 7, 24, [0x12, 0xEF], b.n + 1000); b.devices.append(dev)
+    # This program needs 44 clocks between bytes. Changing the last bit of 0xB4 to the first of 0xAD
+    # shows whether it made it. spi_fast.duet is the one for faster controllers.
+    await b.run(0, B, [4, 5, 6, 7], (52, 0, 0))
+    await b.write(TX, [0xB4, 0xAD], 0)
+    dev = SpiController(4, 5, 6, 7, 52, [0x12, 0xEF], b.n + 1000); b.devices.append(dev)
     assert await b.recv(0, 2) == [(0, 0x12), (0, 0xEF)]
-    assert pack(dev.sampled) == [0xB4, 0x2D]
+    assert pack(dev.sampled) == [0xB4, 0xAD]
     await b.clean(0)
 
 
@@ -304,7 +308,7 @@ async def spi_burst_is_the_loop(dut):
     for progs in ((0, 0x100, 0x100), (0x100, 0, 0), (0x100, 0, 0x100), (0, 0x100, 0)):
         b = await bench(dut); await b.load("spi"); await b.load("spi_fast", 0x100)
         for t, role in ((1, B), (2, MONITOR), (0, A)):
-            await b.run(t, role, [0, 1, 2, 3], (40, 16, 0), pc=progs[t])
+            await b.run(t, role, [0, 1, 2, 3], (52, 16, 0), pc=progs[t])
         down, up = [0xA5, 0x3C, 0x81], [0x0F, 0x77, 0xF1]
         await b.write(TX, up, 1); await b.write(TX, message(down), 0)
         assert await b.recv(0, 3) == [(1, x) for x in up]

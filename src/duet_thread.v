@@ -47,6 +47,10 @@ module duet_thread (
     output reg  [3:0]  drv_oe,
     output reg  [3:0]  drv_val,
     output reg  [15:0] map,
+`ifdef FORMAL
+    output wire [`DUET_F_THREAD-1:0] f_state,
+    output wire [155:0] f_key,
+`endif
     output wire [7:0]  flags
 );
   // ---- host-owned configuration -------------------------------------------
@@ -195,6 +199,10 @@ module duet_thread (
   wire [1:0]  bln   = role[0] ? bdb : bda;
   wire        bbit  = lsb ? o[0] : o[15];
 
+  // An observer that finds the line already there on its first look, after T, came too late to know
+  // when the edge was: its T may be wrong.
+  wire        missed = fresh && d_nowl != 16'd0;
+
   always @(posedge clk) begin
     if (!rst_n) begin
       bst <= 0; bstm <= 0; bcpha <= 0; blead <= 0; bclk <= 0; bs <= 0; bda <= 0; bdb <= 0; bdt <= 0;
@@ -219,6 +227,7 @@ module duet_thread (
           if (bgo) begin
             t <= bclk ? now : t; tgt <= now + bdt; phase <= 1'b0;
             bs <= bstop ? B_DRAIN : B_RUN;
+            if (!bclk && lck == blead) late <= 1'b1;         // the clock has started without us
           end
           if (bedge) begin
             t <= bclk ? now : nowl; tgt <= tgt + bdt; phase <= !phase;
@@ -262,6 +271,7 @@ module duet_thread (
             drv_val[ln] <= v;
             drv_oe[ln]  <= !rel && !(od[ln] && v);
             if (fresh && hard && d_now != 0) late <= 1'b1;
+            if (chk) t <= now;      // an edge: T is when it really happened, as the others see it
             if (wired) kind <= K_WAIT; else busy <= 1'b0;
           end
           K_SAMPLE: if (duel) begin
@@ -277,11 +287,13 @@ module duet_thread (
           K_WAIT: if (hit1) begin
             t <= nowl; busy <= 1'b0;
             if (tosel != 0) f <= 1'b0;
+            if (missed) late <= 1'b1;
           end else if (tmo) begin
             t <= nowl; busy <= 1'b0; f <= 1'b1;
           end
           default: if (hit1 || hit2) begin          // K_OFFER
             t <= nowl; busy <= 1'b0; synced <= 1'b1; f <= !hit1;
+            if (missed) late <= 1'b1;
           end
         endcase
       end
@@ -306,7 +318,7 @@ module duet_thread (
           4'd1: begin                                                          // EDGE
             if (acts) begin
               t <= t_next; busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0;
-              kind <= K_DRIVE; wired <= ir[4];
+              kind <= K_DRIVE; wired <= ir[4]; chk <= 1'b1;
             end else if (synced) synced <= 1'b0;
             else begin
               busy <= 1'b1; fresh <= 1'b1; armed <= 1'b0; kind <= K_WAIT;
@@ -394,6 +406,16 @@ module duet_thread (
       endcase
     end
   end
+
+`ifdef FORMAL
+  // every register in this module, for the proofs in formal/
+  assign f_state = {run, role, od, d1, d2, d3, k, map, pc, t, o, sa, sb, c, x, y,
+      f, b, lst, rs, ended, synced, muted, fault, late, ovf,
+      busy, fresh, armed, kind, tgt, ln, ln2, tosel, v, v2, tog, rel, wired, hard, chk, lsb, strm,
+      bst, bstm, bcpha, blead, bclk, bs, bda, bdb, bdt, phase, need, pusha, pushb, nd, ns, smp,
+      drv_oe, drv_val};
+  assign f_key = {o, c, d3, d2, d1, map, sb, sa, t, synced, muted, ended, f, late, busy, run, role, od[0], 2'd0};
+`endif
 
   always @* case (cfg_addr)
     3'd0: cfg_rd = {8'd0, od, 1'b0, role, run};
