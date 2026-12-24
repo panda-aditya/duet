@@ -1,4 +1,4 @@
-# Duet instruction set (v0)
+# Duet instruction set
 
 A program describes a whole exchange. Each instruction names the **party** that performs it:
 `.A`, `.B` or `.all` (the default). A thread runs the program in one **role**: A, B or monitor.
@@ -11,9 +11,16 @@ or `+d3` (host-set registers), or none. The offset moves `T` forward **for every
 of them share one timeline. Pin changes and samples land exactly at `T`. Whoever observes an
 `edge` sets its own `T` to the moment that edge happened, compensated for the 3-clock input path.
 
-- With an offset, a step is a deadline. Missing it sets the sticky `LATE` flag.
-- Without an offset, it means "as soon as possible after T", and is never late.
+- With an offset, a step is a deadline. Missing it sets the sticky `LATE` flag. An edge made late still
+  counts from the moment it was made, so the parties stay together.
+- Without an offset, it means "as soon as possible after T", and is never late. Parties that sample this
+  way each do it in their own time, so the line has to hold still meanwhile.
+- An observer that finds the line already at the level it was going to wait for came too late to know when
+  the edge was. That sets `LATE` too.
+- So as long as no party is `LATE`, all of them hold the same `T` and the same samples. formal/ checks this.
 - Largest offset: 32767 clocks.
+- The host gives every thread of a conversation the same `d1`-`d3`, and the same `k` if the program uses
+  `k` for more than one party's own business.
 
 One instruction slot is 4 clocks. A thread waits for its previous pin event before it continues.
 
@@ -34,6 +41,8 @@ Lines are logical (0-3); the host maps each to a physical line.
 | `anc.P` | T = max(T, now + 8) | nothing |
 | `quit.P` | if F, stop acting and carry on as a silent observer until `clr` | nothing |
 | `fault.P`, `clr`, `halt`, `nop` | set the fault flag; reset message state; stop and release pins | |
+| `stream.P ck da db +dN [cpol] [cpha] [lsb]` | clocks bytes, dN per half period, until its message ends | takes the clock as it comes, until the line not named here goes high |
+| `burst.P ck da db +dN [cpol] [cpha] [lsb]` | clocks the number of bits in `c`, 1 to 16 | takes the clock as it comes |
 | `mov add sub and xor` `.P rd rs` | rd = rd op rs | nothing |
 | `cmpb.P`, `cmp.P` | F = low bytes, or words, differ | F = 0 |
 | `crc.P rd rs [lsb]` | one CRC step of `rd` with polynomial `rs` and the last sampled bit | nothing |
@@ -42,10 +51,28 @@ Lines are logical (0-3); the host maps each to a physical line.
 Registers: `o sa sb c x y k t`. After `edge` following an `offer`, observers do not wait again:
 the offer already saw that edge.
 
+In a `stream` or `burst`, A drives `da` from its `o` and B drives `db`, and all parties sample both, into
+`sa` and `sb`. The burst unit does this on every clock without the program, so a bit can take as little as
+6 clocks. `stream` also moves the bytes: it pulls each party's from its queue and pushes what the others
+said. A controller with nothing to send pauses the clock; a target sends zeros. A frame that ends inside a
+byte sets the fault flag. Every party must reach a burst before the clock's second edge: nothing on the
+pins can tell one that comes later that it missed a pulse. The programs in fw/ leave time for this
+between the select and the first clock.
+
 Branches: `jmp`, `bf`/`bnf` (F), `b1`/`b0` (last sampled bit), `bsa1`/`bsa0` (bit 0 of `sa`),
 `djnz` (c), `blast`/`bnlast`, `bA`/`bnotA`. **Rule:** a branch that changes the shared conversation
 must test something seen on the wire. `blast`, `bnlast`, `bA`, `bnotA` and `cmp` results are private
-to one party, so those paths must rejoin before the next `edge`. The assembler does not check this yet.
+to one party, so those paths must rejoin before the next timed step. The assembler follows which registers
+the parties can disagree on and refuses a program that breaks this rule.
+
+## Assembler directives
+
+| Directive | Meaning |
+|---|---|
+| `.line name n` | names logical line n |
+| `.def NAME text` | `$NAME` stands for the text, unless the command line gives another (`-D NAME=text`) |
+| `.macro name` ... `.end` | `name` on a line of its own stands for these lines. A label ending in `@` is new each time |
+| `.apart` ... `.together` | the parties run this part each in its own time, for example to find an idle bus, and the next edge brings them back in step. The rule above does not apply inside |
 
 ## Encoding
 
@@ -59,6 +86,7 @@ to one party, so those paths must rejoin before the next `edge`. The assembler d
 | 5 | | line | offset | v | | | chk |
 | 6 | party | line 1 | line 2 | v1 | v2 | 3 = toggle | offer |
 | 7 | party | 9 = push, 8 = high byte | 7 = nb | | | | pull, push |
+| 8, 11 | 11 cpha, 10 party | clock line | offset | first edge rises | 4:3 A's line | 2:1 B's line, 0 lsb | stream, burst |
 | 9 | party | 9:7 function | | 6:4 rd | | 3:1 rs, 0 lsb | ALU |
 | 10 | 11:9 register | 8 = high | 7:0 value | | | | ldi |
 | 12-15 | 13:10 condition | 9:0 address | | | | | branch |
