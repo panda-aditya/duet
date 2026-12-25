@@ -14,7 +14,7 @@ Run it this way, in one process, before every push. Tests run one by one can hid
 
 - Due 18 Jan 2027, 11:59 pm AoE = 19 Jan, 5:29 pm IST. About four designs get made. One entry per team.
 - Needs: public repo with RTL and tests, passing GDS and precheck, architecture and ISA docs, an assembler
-  with example programs, and a verification write-up. The submission form is not up yet. The repo can stay private until then.
+  with example programs, and a verification write-up. The submission form is not up yet. The repo is public since 25 Dec.
 - Reprogrammability is the main criterion. Novel architecture, verification and a readable write-up also count.
 - AI use is allowed and must be described: docs/ai-use.md.
 
@@ -156,7 +156,7 @@ It took synthesis module by module (below), density 50%, and a hold margin of 0.
 | Slowest edge | 1.80 ns; the library allows 2.5. 96 pins in the slow corner miss our own 1 ns target |
 | Pin to pin, with 10 ns for pads and multiplexer | typical 13.4 ns, slow 15.4 ns, up to 18 ns with a heavy load, of a 16.6 ns clock |
 
-It passes Tiny Tapeout's precheck, and so did the same design at 50 MHz (run 51543234810, 1.5 ns to spare). `viewer` fails while the repo is private.
+It passes Tiny Tapeout's precheck, and so did the same design at 50 MHz (run 51543234810, 1.5 ns to spare). `viewer` failed because the repo was still private.
 Its gates pass the 26 tests run on them with `test/gates.sh` (GitHub's own `gl_test` job was too slow to finish and was cancelled). `only_a_and_b_drive` failed at first:
 the test loaded a program over one that was still running. It now stops the thread first.
 
