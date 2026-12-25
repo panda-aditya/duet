@@ -1137,43 +1137,93 @@ async def dali_broken_frame(dut):
 
 # ---- understudies: a thread that has only listened takes over in the middle of a message ----------------------
 
-async def target_dies(b, dies):
-    """Power is lost `dies` clocks after the first START. One message to 0x42, one more, one to nobody."""
-    whole = [0x84, 0x10, 1, 2, 3, 4, 5, 0x84, 0x20, 9]
-    start = b.n + 1500
-    real = I2cTarget(0, 1, 0x42); mortal = Mortal(real, start + dies)
-    c = I2cController(0, 1, 45, [(0x84, whole[1:7]), (0x84, whole[8:]), (0x66, [7])], start)
-    b.devices[:] = [mortal, c]
+async def target_dies(b, dies, messages, back=None, **target):
+    """Power is lost `dies` clocks after the first START. The host of the understudy hears every byte written, keeps a copy of the
+    registers from them, and gives the reply to a read as soon as it knows the pointer. The controller must not notice anything."""
     await b.run(0, B, [0, 1], I2C_D, k=0x84, od=3)
-    got = []
+    start = b.n + 200; real = I2cTarget(0, 1, 0x42, **target); regs = list(real.mem)
+    c = I2cController(0, 1, 45, messages, start)
+    b.devices[:] = [Mortal(real, start + dies, None if back is None else start + dies + back), c]
+    got, told = [], [x for a, m in messages if a >> 1 == 0x42 for x in [a, *(m if not a & 1 else [])]]
+    reads = [(m, regs[messages[i - 1][1][0]:][:m]) for i, (a, m) in enumerate(messages) if a & 1]
+    want = [x for _, r in reads for x in r]
     while not c.done:
         got += [w & 255 for w in await b.read(RX, 4, 0) if w >> 15]
+        if reads and len(got) >= 2: await b.write(TX, message(reads.pop(0)[1]), 0)
+    late = b.n < start + dies
     await b.clocks(300); got += [w & 255 for w in await b.read(RX, 4, 0) if w >> 15]
-    if mortal.pulling:                                            # nobody can hide this one, but the next message works
-        assert c.acks[-4:] == [1, 1, 1, 0], (dies, c.acks)
-        await b.read(STATUS, 1, 0); await b.write(STATUS, [0], 0)
-        return False
-    assert c.acks == [1] * 10 + [0], (dies, c.acks)
-    kept = [x for x in real.log if isinstance(x, int)]
-    first = len(whole) - len(got)
-    assert got == whole[first:], (dies, got)                      # no gap in what the understudy has
-    assert [x for x in whole[2:first] if x < 6] == kept, (dies, kept, got)      # nor between the two
-    await b.clean(0)
-    return True
+    assert c.acks == [int(a >> 1 == 0x42) for a, m in messages for _ in range(1 if a & 1 or a >> 1 != 0x42 else 1 + len(m))], (dies, c.acks)
+    assert c.got == want, (dies, c.got, want)
+    assert got == told, (dies, got)
+    wrote = [x for a, m in messages if a == 0x84 for x in m[1:]]; kept = [x for x in real.log if isinstance(x, int)]
+    if back is None: assert kept == wrote[:len(kept)], (dies, kept)
+    s = (await b.read(STATUS, 1, 0))[0]; await b.write(STATUS, [0], 0)
+    assert not s & (LATE | OVF) and b.contention == 0, (dies, hex(s))
+    return "lives" if late else "dies", bool(s & FAULT), kept == wrote
+
+
+I2C_WRITES = [(0x84, [0x10, 1, 2, 3, 4, 5]), (0x84, [0x20, 9]), (0x66, [7]), (0x84, [0x40, 8])]
+I2C_REGISTER = [(0x84, [0x20]), (0x85, 3), (0x84, [0x30, 7])]
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def understudy_for_a_target_early(dut):
     b = await bench(dut); await b.load("i2c_understudy_b")
-    seamless = [await target_dies(b, d) for d in range(200, 6000, 531)]
-    assert seamless.count(True) >= 8, seamless
+    for d in range(200, 7500, 531): assert (await target_dies(b, d, I2C_WRITES))[1:] == (True, False), d        # FAULT: the host knows
 
 
 @cocotb.test(timeout_time=8, timeout_unit="ms")
 async def understudy_for_a_target_late(dut):
     b = await bench(dut); await b.load("i2c_understudy_b")
-    seamless = [await target_dies(b, d) for d in range(6100, 11900, 531)]
-    assert seamless.count(True) >= 8, seamless
+    for d in range(7500, 14500, 531): assert (await target_dies(b, d, I2C_WRITES))[1:] == (True, False), d
+    assert await target_dies(b, 10**6, I2C_WRITES) == ("lives", False, True)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def understudy_for_a_target_in_an_acknowledge(dut):
+    """It dies while it pulls the line low, before, during and after the clock pulse: alone, that is a NACK or a STOP."""
+    b = await bench(dut); await b.load("i2c_understudy_b")
+    for d in range(1540, 1740, 13): await target_dies(b, d, I2C_WRITES[1:])
+
+
+@cocotb.test(timeout_time=12, timeout_unit="ms")
+async def understudy_for_a_target_in_a_read(dut):
+    """Register read. From the pointer to the last byte, the understudy says each bit after the target, and all of it without."""
+    b = await bench(dut); await b.load("i2c_understudy_b")
+    for d in [*range(3000, 11200, 401), *range(5630, 5820, 37)]: await target_dies(b, d, I2C_REGISTER)
+    assert await target_dies(b, 10**6, I2C_REGISTER) == ("lives", False, True)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def understudy_and_an_odd_target(dut):
+    """One that holds the clock, before a byte or an acknowledge, and dies meanwhile; one that acknowledges late, or refuses: it lives, but the
+    understudy can't tell, and says FAULT; one that comes back."""
+    b = await bench(dut); await b.load("i2c_understudy_b")
+    for d in (5300, 5500, 5700, 6500): await target_dies(b, d, I2C_REGISTER, stretch=300)
+    for d in (1600, 1750, 1850, 3450): await target_dies(b, d, I2C_WRITES, ack_stretch=200)
+    assert await target_dies(b, 10**6, I2C_WRITES, ack_stretch=200) == ("lives", False, True)
+    assert await target_dies(b, 10**6, I2C_WRITES, ack_stretch=200, late=True) == ("lives", True, True)
+    assert await target_dies(b, 10**6, I2C_WRITES, room=3) == ("lives", True, False)
+    for d, back in ((1650, 700), (3300, 2500), (6000, 4000)): await target_dies(b, d, I2C_WRITES, back)
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def understudy_with_a_silent_host(dut):
+    """It never gets a reply to say. It stays out of reads, never holds the clock, and is there for the next write."""
+    b = await bench(dut); await b.load("i2c_understudy_b"); held = [0]
+
+    class Watch:
+        def step(self, n, pads, drive): held[0] += int(dut.uio_oe.value) & 1
+    for d, acks in ((10**6, [1] * 6), (3500, [1, 1, 0, 1, 1, 1]), (7000, [1] * 6)):
+        await b.run(0, B, [0, 1], I2C_D, k=0x84, od=3)
+        real = I2cTarget(0, 1, 0x42); c = I2cController(0, 1, 45, I2C_REGISTER, b.n + 200)
+        b.devices[:] = [Mortal(real, b.n + 200 + d), c, Watch()]
+        while not c.done: await b.clocks(100)
+        await b.clocks(300); assert c.acks == acks, (d, c.acks)
+        if d == 10**6: assert c.got == real.mem[0x20:0x23]
+        s = (await b.read(STATUS, 1, 0))[0]; assert not s & (LATE | OVF) and bool(s & FAULT) == (d < 10**6), hex(s)
+        assert [w & 255 for w in await b.read(RX, 8, 0) if w >> 15][-3:] == [0x84, 0x30, 7]
+    assert held == [0]
 
 
 class LastEdge:
@@ -1204,6 +1254,23 @@ async def controller_dies(b, dies, understudy, rnd, message):
     while not other.done: await b.clocks(100)
     await b.clocks(200)
     return stuck, other.acks == [1, 1, 1] and real.log[before:] == ["S", 0xAB, "P"]
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def understudy_leaves_a_live_controller_alone(dut):
+    """It takes a rest shorter than d3, or sends a STOP in the middle of a read. The understudy never touches the bus: that isn't stuck."""
+    b = await bench(dut); await b.load("i2c_understudy_a"); drove = [0]
+
+    class Watch:
+        def step(self, n, pads, drive): drove[0] += int(dut.uio_oe.value) & 3 != 0
+    for how in (dict(pause=(8, 1, 1800)), dict(pause=(24, 1, 1800)), dict(pause=(40, 1, 1800)), dict(pause=(30, 0, 5000)),
+                *(dict(stop_at=k) for k in (28, 32, 33, 34, 42, 43, 51, 52))):
+        await b.run(0, A, [0, 1], (40, 80, 2000), k=0x84, od=3)
+        real = I2cTarget(0, 1, 0x42); real.mem = [0xFF] * 256
+        c = I2cController(0, 1, 45, [(0x84, [0x20]), (0x85, 3), (0x84, [0x10, 0xAB])], b.n + 200, **how); b.devices[:] = [real, c, Watch()]
+        while not c.done: await b.clocks(100)
+        await b.clocks(4000)
+        assert c.acks[-3:] == [1, 1, 1] and real.log[-2:] == [0xAB, "P"] and drove == [0], (how, c.acks, drove)
 
 
 I2C_READ, I2C_WRITE = (0x85, 4), (0x84, [0x20, 0, 0x5A, 0])
@@ -1295,7 +1362,7 @@ async def modbus_dies(dut, moments):
 
 # The reply is 90 bits of 208 clocks. The moments cover every part of a bit, and the gaps between bytes.
 @cocotb.test(timeout_time=30, timeout_unit="ms")
-async def modbus_understudy_early(dut): await modbus_dies(dut, [0, 60, 130, 700, 1475, 2050, 2110])
+async def modbus_understudy_early(dut): await modbus_dies(dut, [0, 60, 96, 103, 130, 700, 1475, 1763, 2050, 2110])       # 96 and 103: just before the controller samples a 0
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")
@@ -1308,14 +1375,14 @@ async def modbus_understudy_late(dut): await modbus_dies(dut, range(11400, 18600
 
 @cocotb.test(timeout_time=20, timeout_unit="ms")
 async def modbus_understudy_stands_by(dut):
-    """A device that lives: the understudy never touches the line. One that was dead before the request: it answers alone.
+    """A device that lives: the understudy never pulls the line low alone. One that was dead before the request: it answers alone.
     One that says something else: the understudy drops its own reply, or takes over, but is ready for the next request."""
     b = await bench(dut); await b.load("modbus"); ctl, dev = ModbusController(0, MB_BIT), ModbusDevice(0, MB_BIT, 0x11, MB_REGS)
     b.devices[:] = [ctl, dev]; await b.run(0, B, [0], MB_D, k=0x1100, od=1); await b.clocks(20 * MB_BIT); ask = [0x11, 3, 0, 0, 0, 2]
     drove = [0]
 
     class Watch:
-        def step(self, n, pads, drive): drove[0] += int(dut.uio_oe.value) & 1
+        def step(self, n, pads, drive): drove[0] += int(dut.uio_oe.value) & 1 and not (int(dut.ext_oe.value) & 1 and not int(dut.ext_val.value) & 1)
     b.devices.append(Watch())
     for _ in range(2):
         got, want = await modbus_ask(b, ctl, 0, dict(MB_REGS), ask); assert got == want and len(got[0]) == 9

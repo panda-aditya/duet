@@ -1,6 +1,7 @@
 ; I2C understudy for a controller (role A). A controller that dies while the target sends a 0 or acknowledges leaves
 ; the target holding the data line low, and the bus is stuck: nobody can send a START. The understudy has followed every bit in silence, so
 ; it knows how many the target still has to send. It clocks exactly those, refuses the next byte and sends a STOP.
+; It touches the bus only when the clock has been high for d3 with the data line low: a bus with both lines high is free already.
 ; This image is for the understudy and for monitors only: no thread can play the target or the controller with it.
 ; A START or STOP while the clock is high for an acknowledge or a bit that the target sends is not recognised.
 ; d1 = quarter period, d2 = half period, d3 = how long the clock may stand still before the controller
@@ -115,13 +116,19 @@ again:  edge.A  sda 0 +d2
 
 ; ---- finish what the controller began: c counts the bits, this one included ----
 .apart
-askd:   ldi     c 9             ; gone during the acknowledge of the address: for a read, a whole byte follows
+askd:   chk     sda 0
+        bf      idle            ; not stuck: the next controller can send a START
+        ldi     c 9             ; gone during the acknowledge of the address: for a read, a whole byte follows
         bsa1    finish
-wrote:  clr.A                   ; for a write, nothing more
+wrote:  chk     sda 0
+        bf      idle
+        clr.A                   ; for a write, nothing more
         anc.A
         edge.A  scl 0
         jmp     stop
-finish: clr.A
+finish: chk     sda 0
+        bf      idle
+        clr.A
         set.A   sda 1
         anc.A
         edge.A  scl 0

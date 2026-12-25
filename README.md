@@ -22,18 +22,19 @@ Start a thread as A and it is the SPI controller. Start another as B from the sa
 the target. Start a third as a monitor and it reports both directions without touching the bus.
 
 **The understudy.** A thread that plays a party in silence knows as much as that party does, so it can take over in the middle of a message.
-Unplug an I2C target during a write and its understudy gives the very acknowledge that went missing: the controller never notices. Unplug a
-controller that left the bus stuck, and its understudy sends exactly the clocks that the target still waits for, then a STOP.
-An acknowledge that is missing looks the same whether the target is dead or refuses, so it is for targets that never refuse.
+Unplug an I2C target at any moment of a write or a read, and its understudy has already backed up the very bit it was sending: the controller never notices.
+Unplug a controller that left the bus stuck, and its understudy sends exactly the clocks that the target still waits for, then a STOP.
 On a Modbus line an understudy completes the reply of a device that falls silent in the middle of a byte, and the CRC comes out right.
+Two conditions: an acknowledge that is missing looks the same whether the target is dead or refuses, so it is for targets that never refuse.
+And for reads the understudy's host needs a copy of what the device would have sent.
 
 | Program | Words | Tested against |
 |---|---|---|
 | [uart](fw/uart.duet) | 17 | senders and a listener 3% off speed |
 | [spi](fw/spi.duet), [spi_fast](fw/spi_fast.duet) | 26, 13 | a reference target at 10 MHz and controller at 7.5 MHz, in all four modes |
 | [i2c](fw/i2c.duet) | 91 | a reference controller and target: repeated START, stretching, NACK |
-| [i2c_understudy_b](fw/i2c_understudy_b.duet), [_a](fw/i2c_understudy_a.duet) | 109, 111 | a target and a controller that lose power at many different moments |
-| [modbus](fw/modbus.duet) | 146 | a reference controller and device: CRC, exceptions, and a device that goes silent at 21 different moments of its reply |
+| [i2c_understudy_b](fw/i2c_understudy_b.duet), [_a](fw/i2c_understudy_a.duet) | 158, 117 | a target and a controller that lose power at many different moments |
+| [modbus](fw/modbus.duet) | 137 | a reference controller and device: CRC, exceptions, and a device that goes silent at 21 different moments of its reply |
 | [can](fw/can.duet) | 314 | a reference node 0.1% off speed: stuffing, CRC, arbitration, 125 and 250 kbit/s |
 | [onewire](fw/onewire.duet) | 51 | a reference master and ROM part |
 | [ps2](fw/ps2.duet) | 50 | a reference keyboard and host |

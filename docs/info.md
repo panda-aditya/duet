@@ -30,6 +30,16 @@ rises again.
 | 3 | receive queue (read): `{valid, 5'b0, first byte of a frame, stream, byte}`, 16 words |
 | 4 | status (write clears faults): `{tx level[3:0], rx level[3:0] (15 can also mean 16), overflow, late, fault, muted, ended, F, busy, run}` |
 
+**Understudies.** A thread can follow a device that is not Duet's, in silence, and take its place when it dies. Three images do that:
+
+| Image | Stands in for | Its host | When it helps |
+|---|---|---|---|
+| `i2c_understudy_b` | an I2C target that never refuses | gets every byte written to the target, addresses included; gives the reply to a read before that read begins | at once: the controller sees no difference |
+| `i2c_understudy_a` | an I2C controller | nothing to do | the clock has been high for d3 with SDA low: it clocks out what the target still wants to send, then a STOP |
+| `modbus` | a Modbus RTU device | gives the same reply as the device, before the device begins | at once: the controller gets the whole reply, with a correct CRC |
+
+`fault` in the status says that the device was missing. The limits are at the head of each program.
+
 ## How to test
 
 Load a program, set a thread's pc, line map and offsets, then write its control word. `rst_n` has to be low for at least 4 clocks. It takes the design

@@ -133,11 +133,19 @@ class SpiController:
 
 
 class I2cTarget:
-    """Register-file target: first written byte is the pointer. Event driven."""
-    def __init__(self, scl, sda, addr, stretch=0):
+    """Register-file target: first written byte is the pointer. Event driven. `stretch` holds the clock low before each byte
+    it sends, `ack_stretch` before each acknowledge; if that is `late`, it pulls the data line only 10 clocks before
+    it lets the clock go. After `room` bytes of data it refuses the next, and listens again from the next START on."""
+    def __init__(self, scl, sda, addr, stretch=0, ack_stretch=0, late=False, room=None):
         self.scl, self.sda, self.addr, self.stretch = scl, sda, addr, stretch
+        self.ack_stretch, self.late, self.room = ack_stretch, late, room
         self.mem, self.ptr, self.log = [i * 7 & 255 for i in range(256)], 0, []
         self.c = self.d = 1
+        self.state, self.pull, self.hold = "idle", False, 0
+
+    def reset(self, pads):
+        """The power is back: it waits for a START."""
+        self.c, self.d = pads >> self.scl & 1, pads >> self.sda & 1
         self.state, self.pull, self.hold = "idle", False, 0
 
     def step(self, n, pads, drive):
@@ -151,7 +159,9 @@ class I2cTarget:
             elif self.state == "send" and d: self.state = "nacked"
             self.n += 1
         elif self.c and not c and self.state not in ("idle", "nacked"):
-            if self.n == 8: self.byte_end()
+            if self.n == 8:
+                self.byte_end()
+                if self.pull: self.hold = self.ack_stretch
             elif self.n == 9:
                 self.n, self.sh, self.pull = 0, 0, False
                 if self.state == "addr": self.state = "send" if self.rw else "ptr"
@@ -162,7 +172,7 @@ class I2cTarget:
             if self.state == "send" and self.n < 8: self.pull = not self.out >> (7 - self.n) & 1
         elif self.c and not c: self.pull = False
         self.c, self.d = c, d
-        if self.pull: drive(self.sda, 0)
+        if self.pull and not (self.late and self.n == 8 and self.hold > 10): drive(self.sda, 0)
         if self.hold: self.hold -= 1; drive(self.scl, 0)
 
     def byte_end(self):
@@ -173,6 +183,8 @@ class I2cTarget:
             self.pull = True
         elif self.state == "ptr": self.ptr = self.sh; self.pull = True
         elif self.state == "recv":
+            if self.room == 0: self.state = "idle"; return
+            if self.room: self.room -= 1
             self.mem[self.ptr] = self.sh; self.log.append(self.sh)
             self.ptr = self.ptr + 1 & 255; self.pull = True
 
@@ -181,9 +193,11 @@ class I2cController:
     """Runs messages, joined by repeated STARTs and ended by a STOP. Each is (address byte, data to
     write or number of bytes to read). Waits for a stretched clock. Notes ACKs and what it reads.
     With false_start, breaks off the first address after that many bits with a repeated START; 9: it sends all of
-    somebody else's address, and the START comes while the clock is high for the acknowledge."""
-    def __init__(self, scl, sda, quarter, messages, start, false_start=0):
-        self.false_start = false_start
+    somebody else's address, and the START comes while the clock is high for the acknowledge.
+    `pause` = (bit, level, clocks): it takes a rest during that bit, counted from 0 over all messages, with the clock at that level.
+    `stop_at` = bit: it sends a STOP there instead, whatever the bit was for, and goes on with the next message."""
+    def __init__(self, scl, sda, quarter, messages, start, false_start=0, pause=None, stop_at=None):
+        self.false_start, self.pause, self.stop_at, self.bits = false_start, pause, stop_at, 0
         self.pin, self.q, self.messages, self.start = (scl, sda), quarter, messages, start
         self.out, self.acks, self.got, self.done = [1, 1], [], [], False
         self.script = self.run()
@@ -197,12 +211,19 @@ class I2cController:
     def wait(self, n):
         for _ in range(n): yield
 
+    def rest(self, level):
+        if self.pause and self.pause[:2] == (self.bits, level): yield from self.wait(self.pause[2])
+
     def bit(self, v):
+        if self.bits == self.stop_at: raise EOFError
         yield from self.wait(self.q)
         self.out[1] = v
+        yield from self.rest(0)
         yield from self.wait(self.q)
         yield from self.rise()
         got = self.sda
+        yield from self.rest(1)
+        self.bits += 1
         yield from self.wait(self.q)
         self.out[0] = 0
         return got
@@ -218,10 +239,24 @@ class I2cController:
         return r, (yield from self.bit(ack))
 
     def run(self):
+        while True:
+            try: yield from self.messages_run(); return
+            except EOFError:                                                         # a STOP out of turn, then the messages that are left
+                self.bits += 1; yield from self.stop(); yield from self.wait(4 * self.q)
+                self.messages = self.messages[self.at + 1:]; self.done = not self.messages
+                if self.done: return
+
+    def stop(self):
+        yield from self.wait(self.q); self.out[1] = 0
+        yield from self.wait(self.q); yield from self.rise()
+        self.out[1] = 1
+
+    def messages_run(self):
         if self.false_start:
             self.out[1] = 0; yield from self.wait(2 * self.q); self.out[0] = 0
             for i in range(min(self.false_start, 8)): yield from self.bit((self.messages[0][0] ^ 0x42 * (self.false_start > 8)) >> 7 - i & 1)
         for i, (addr, body) in enumerate(self.messages):
+            self.at = i
             if i or self.false_start:                                                # repeated START
                 yield from self.wait(self.q); self.out[1] = 1
                 yield from self.wait(self.q); yield from self.rise()
@@ -237,18 +272,19 @@ class I2cController:
                 for v in body:
                     _, nack = yield from self.byte(v, 1)
                     self.acks.append(1 - nack)
-        yield from self.wait(self.q); self.out[1] = 0
-        yield from self.wait(self.q); yield from self.rise()
-        self.out[1] = 1; self.done = True
+        yield from self.stop(); self.done = True
 
 
 class Mortal:
     """Any device, until clock `dies`: then it loses power and lets go of everything. `pulling` tells
-    whether it was driving a line at that moment."""
-    def __init__(self, dev, dies): self.dev, self.dies, self.pulling = dev, dies, False
+    whether it was driving a line at that moment. From clock `back` on it has power again, if that is given."""
+    def __init__(self, dev, dies, back=None): self.dev, self.dies, self.back, self.pulling = dev, dies, back, False
 
     def step(self, n, pads, drive):
-        if n >= self.dies: return
+        if n >= self.dies:
+            if n == self.back: self.dev.reset(pads)
+            if self.back is None or n < self.back: return
+            self.dev.step(n, pads, drive); return
         self.pulling = False
 
         def watch(pin, v): self.pulling = True; drive(pin, v)
