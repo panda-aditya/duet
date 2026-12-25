@@ -102,32 +102,32 @@ monitor without a change to the hardware or the assembler: tests `ws2812_*` and 
 
 ## Layout
 
-**The design with the frame unit**, commit 4b383e4, **passes Tiny Tapeout's own build and all ten checks of its precheck**: GitHub run 51649892760, 25 Dec.
-Clean at 60 MHz in every corner. LibreLane 3.1.0 run on our own computer gives the same netlist, byte for byte.
+**The design with the frame unit**, commit 4283277, **passes Tiny Tapeout's own build, all ten checks of its precheck and its gate-level job**: GitHub run
+51675125234, 25 Dec. Clean at 60 MHz in every corner. LibreLane 3.1.0 run on our own computer gives the same netlist, byte for byte.
 
-| | 4b383e4, official | with `GRT_DESIGN_REPAIR_MAX_SLEW_PCT` 45, built here |
+| | 4283277, the one to submit | 4b383e4, the build before (run 51649892760) |
 |---|---|---|
-| Setup slack at 60 MHz | slow +0.45 ns, typical +6.4, fast +9.7 | slow +1.19 ns, typical +6.8, fast +9.8 |
-| Hold slack, after 0.25 ns of clock uncertainty | slow +0.53 ns, typical +0.23, fast +0.05 | slow +0.40 ns, typical +0.16, fast +0.02 |
+| `GRT_DESIGN_REPAIR_MAX_SLEW_PCT` | 45 | not set |
+| Setup slack at 60 MHz | slow +1.19 ns, typical +6.8, fast +9.8 | slow +0.45 ns, typical +6.4, fast +9.7 |
+| Hold slack, after 0.25 ns of clock uncertainty | slow +0.40 ns, typical +0.16, fast +0.02 | slow +0.53 ns, typical +0.23, fast +0.05 |
 | Routing, LVS, antennas, load | clean | clean |
-| Power | all shapes on VPWR and VGND connected; IR drop below 0.3 mV | same |
-| Slowest edge, of 2.5 ns allowed | 2.5016 ns, at one pin in the slow corner | 1.71 ns |
-| Pins in the slow corner over our own 1 ns target | 122 | 26 |
+| Power | all shapes on VPWR and VGND connected; IR drop below 0.4 mV | same |
+| Slowest edge, of 2.5 ns allowed | 1.71 ns | 2.5016 ns, at one pin in the slow corner |
+| Pins in the slow corner over our own 1 ns target | 26 | 122 |
 | Pin to pin, with 10 ns for pads and multiplexer | typical 13.9 ns, slow 16.3, up to 17.6 with a heavy load, of a 16.6 ns clock | same |
-| Area, memory included | 53% of the core | 56% |
+| Area, memory included | 56% of the core | 53% |
 
-The slowest edge is on a wire that the detailed router took the long way round (765 um for 165), which the repair before it can't foresee. The setting
-tells that repair to leave more room. It is luck as well: 20 and 30 gave edges of 2.84 and 3.14 ns on other wires. src/config.json now says 45, and the
-official build of that is still to come.
+The slowest edge of 4b383e4 is on a wire that the detailed router took the long way round (765 um for 165), which the repair before it can't foresee. The
+setting tells that repair to leave more room. It is luck as well: 20 and 30 gave edges of 2.84 and 3.14 ns on other wires. The hardware is the same in both.
 
-The gates of 4b383e4 pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them.
+metrics.csv shows 13579 power grid violations. That count is from the check before Project.ExtendPowerStripes connects the memory, as in the organisers'
+SRAM example; the check that counts is the one on the finished layout, in the log of Project.IRDropReport.
 
-GitHub's `gl_test` job failed on 4b383e4 before it ran a test: cocotb's makefile hands the test filter to the shell without quotes. test/Makefile quotes it now. The job's own steps, Icarus 13 and IHP's cell
-models untouched, run its tests here.
+Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them, and the 11 of GitHub's `gl_test`.
 
 It took synthesis module by module (below), density 50%, and a hold margin of 0.1 ns after global routing: with 0.05, seven paths failed hold by up to 0.036 ns.
 
-**The design before the frame unit**, tag `safe-60mhz`: the fallback. 60 MHz closes in every corner, on GitHub run 51543242748 (branch `exp/rcgrt`).
+**The design before the frame unit**, tag `safe-60mhz`: the fallback. 60 MHz closes in every corner, on GitHub run 51543242748 (commit 78b8c0d: the tag's hardware, other comments and formal-only code).
 
 | | |
 |---|---|
@@ -137,7 +137,7 @@ It took synthesis module by module (below), density 50%, and a hold margin of 0.
 | Slowest edge | 1.80 ns; the library allows 2.5. 96 pins in the slow corner miss our own 1 ns target |
 | Pin to pin, with 10 ns for pads and multiplexer | typical 13.4 ns, slow 15.4 ns, up to 18 ns with a heavy load, of a 16.6 ns clock |
 
-It passes Tiny Tapeout's precheck, and so did the same design at 50 MHz (`exp/rc50`, run 51543234810, 1.5 ns to spare). `viewer` fails while the repo is private.
+It passes Tiny Tapeout's precheck, and so did the same design at 50 MHz (run 51543234810, 1.5 ns to spare). `viewer` fails while the repo is private.
 Its gates pass the 26 tests run on them with `test/gates.sh` (GitHub's own `gl_test` job was too slow to finish and was cancelled). `only_a_and_b_drive` failed at first:
 the test loaded a program over one that was still running. It now stops the thread first.
 
@@ -228,7 +228,7 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 
 1. The design with the frame unit passes the official build, the precheck and the gate-level tests: it is what to submit. The commit that is submitted needs
    an official run of its own, so freeze the design first. The fallback stays under the tag `safe-60mhz`.
-2. Improve the design where it helps the entry, from similar designs elsewhere too; credit them and mind their licences. Aditya allowed changes to
+2. Optional: improve the design where it helps the entry, from similar designs elsewhere too; credit them and mind their licences. Aditya allowed changes to
    the hardware on 24 Dec. Any such change means tests, proofs and layout again.
 3. **Write-up**, in Aditya's own words, once the design is finished, with the design understood well enough to defend.
    By 16 Jan, then two days' margin.
