@@ -24,3 +24,7 @@ The competition allows AI tools and asks entrants to describe their use.
   of them right, redesigned the receiver, and wrote tests for most. The same model then reviewed the redesign: 15 more points, handled the same way.
 - 24 Dec 2026, comparison: at Aditya's request GPT-6.3 Astra compared the layouts and sources of the chip with and without the frame unit. Claude reproduced
   its three hardware findings and one firmware bug in simulation, each with a test that failed first, then fixed them. On its advice, Claude also wrote the Modbus program, a second understudy on an unrelated bus.
+- 25 Dec 2026: Aditya asked for the understudies to be tested against many more kinds of failure. Claude wrote a sweep that kills a device at every so many clocks
+  of its message in 29 circumstances. It showed that a target that died in a read could hand the controller wrong data, that a Modbus reply broke if the
+  device died just before a 0 was sampled, and that the controller's understudy meddled with a live controller. Claude rewrote the first and fixed the
+  others, in firmware alone, and added tests; three were run on the old programs and failed there.

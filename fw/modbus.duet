@@ -1,9 +1,10 @@
 ; Modbus RTU device (8N1), and the understudy of one. Role B; nothing else is in this image.
 ; It passes each request on to its host, and checks the CRC. If that is right and the request is for this address, it waits for the reply
 ; in its queue, CRC included, and sends it. The host has to give one for each such request.
-; The understudy is given the same reply as the device it stands in for. While that one sends, it compares every bit, and drives nothing.
-; If the line is high where a 0 belongs, the device is gone: the understudy pulls the line low within the same bit, before the controller
-; samples it, and sends the rest. The controller notices nothing. FAULT tells the host about it.
+; The understudy is given the same reply as the device it stands in for. While that one sends, it compares every bit a quarter into it, and
+; pulls the line low as well for the middle of each 0. So a device that dies in a 0 leaves it whole. If the line is high where a 0 belongs, the
+; device is gone: the understudy sends that 0, well before the controller samples it, and the rest. The controller notices nothing. FAULT tells
+; the host about it.
 ; It only works for a device that would say exactly the same: a live one that sends a 1 for the understudy's 0 is taken for dead.
 ; If it sends a 0 for a 1 it is alive and knows better: the understudy drops its reply, with FAULT too.
 ; K = address << 8, + 1 for the device, + 0 for an understudy.
@@ -93,12 +94,9 @@ fbit:   mov     sa sb
         bsa1    one
         get.A   bus +d1         ; a 0
         b1      dead0
-        mov     x t
-        edge.A  bus 1 to=d1     ; and it has to stay there until well after the middle
-        bnf     dead1
-        mov     x t
-        edge.A  bus 1 to=d1
-        bnf     dead2
+        set.B   bus 0           ; it holds until three quarters, whatever becomes of the device
+        chk     bus 0 +d1
+        rel.B   bus +d1
         rel.B   bus +d1
         jmp     fnext
 one:    get.A   bus +d1
@@ -122,15 +120,9 @@ drop:   blast   start
         jmp     drop
 
 ; ---- we send ----
-dead1:  mov     t x             ; back from the edge to where this quarter began
 dead0:  set.B   bus 0
         fault
         chk     bus 0 +d1
-        chk     bus 0 +d1
-        jmp     anext
-dead2:  mov     t x
-        set.B   bus 0
-        fault
         chk     bus 0 +d1
         jmp     anext
 abit:   mov     x sb

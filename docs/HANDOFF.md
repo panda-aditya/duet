@@ -3,7 +3,7 @@
 ## Start here
 
 ```sh
-make -C test                # expect TESTS=102 PASS=102; about 16 minutes
+make -C test                # expect TESTS=107 PASS=107; about 16 minutes
 make -C test SRAM=ihp       # same suite on IHP's memory model
 ```
 
@@ -45,12 +45,15 @@ READMEs of 213 repos found on GitHub, then the closest ones read) found other en
 as the parties do. So it can take over in the middle of a message, from firmware alone (`clr.B` after `quit.B`). It has to be started as an A or
 a B for that: `clr` doesn't give a thread with the monitor role a part.
 
-- `fw/i2c_understudy_b.duet`: the target dies, and the understudy gives the very acknowledge that went missing. The controller sees no error,
-  and no byte is lost or doubled.
+- `fw/i2c_understudy_b.duet`: the understudy says everything the target says, a moment later: every acknowledge and every 0. The lines are open
+  drain, so two that pull are as good as one, and a target that dies, in a write or a read, in a bit or an acknowledge, leaves no trace on the bus.
+  Its host hears every byte written, so it can keep a copy of the registers and give the reply to the next read beforehand.
 - `fw/i2c_understudy_a.duet`: the controller dies and leaves the target holding SDA low, so the bus is stuck. The understudy knows how many bits
-  the target still has to send, clocks exactly those, refuses the next byte and sends a STOP.
+  the target still has to send, clocks exactly those, refuses the next byte and sends a STOP. It acts only when the clock has been high for d3
+  with SDA low: a bus with both lines high isn't stuck, and then it stays out.
 - `fw/modbus.duet`: the same on an unrelated bus. A Modbus RTU device falls silent in the middle of its reply; the understudy, which holds the same
-  reply, compares every bit on the line with its own and fills in from the first 0 that is missing, within that bit. The CRC comes out right.
+  reply, compares every bit on the line with its own, holds every 0 through the middle of the bit as well, and carries on alone from the first 0
+  that is missing. The CRC comes out right.
 
 None of the 150 entries' READMEs searched on 24 Dec describes this. The nearest: RelWire's agents give a role up in mid-message, but don't take one;
 dhruvauppaluri's answers for a device after it was unplugged, from the next message on; wirelingo reloads one core while others run.
@@ -74,13 +77,29 @@ could part unnoticed.
 | **USB at low speed (1.5 Mbit/s) and full speed (12 Mbit/s)**, one image as host, device and analyser: the first steps of enumeration (reading the device descriptor and giving an address, not a configuration) by an outside host and of an outside device, NAK, bad CRCs, timeouts, a bus reset, noise and cut packets. As a device it answers 2 bits after a packet at low speed and 5.2 to 6.0 at full speed, of 6.5 allowed | tests `usb_*` |
 | Full speed from a far end 0.25% off speed, low speed 1.5% off | tests `usb_listen_*` |
 | HDLC frames with NRZI, 2% off speed, aborts at seven places | tests `hdlc_*` |
-| An understudy takes over from a target or a controller that dies, at 22 and 47 different moments; without it, the next message is lost after 7 of 22 deaths in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
+| I2C understudies: a target or a controller dies at any of many moments, also with stretching, a reboot or a silent host. Without one, the next message is lost after 7 of 22 deaths of a controller in a read and 3 of 3 in an acknowledge | tests `understudy_*`, `a_dead_controller_blocks_the_bus` |
+| The same in 29 circumstances, with a death at every 61st clock of the message: see "How far the understudies go" | `test/understudy_sweep.sh 61`, about an hour |
 | Modbus RTU: a device (reads, a write, an exception, others' and damaged requests), and an understudy that completes the reply of one that goes silent at 21 different moments | tests `modbus_*` |
 | **Isolation, proved:** nothing that threads 1-3 or the host's traffic with them do can change any register, queue or pin drive of thread 0. Given that they leave its program words alone and don't drive the pins it listens to | `cd formal && sby -f isolation.sby prove cover` |
 | **Lockstep, proved for one step at a time:** A, B and a monitor that start a step together end it with the same T, samples and F. Exactly the parties that come too late are `LATE`, every party drives what it should on every clock, and T, F and the sample are what the instruction asks for. For edge, set, put, get and chk, within the bounds at the top of formal/lockstep.sv | `formal/cases.sh edge` (or set, put, get, chk): 53 cases each |
 | The same for all of those, and for offers and bursts of 1-3 bits (for a burst's data only that the parties agree), by simulation of every start time within the bounds with random data | `formal/lockstep_sim.sh` |
 | The checks notice bugs: 32 of 32 planted ones give a counterexample | `formal/mutants.sh` |
 | The assembler refuses a program whose parties could take different paths | `python3 tools/test_duetasm.py` |
+
+**How far the understudies go** (25 Dec, `test/understudy_sweep.sh 61`, 9460 simulated deaths, rests and STOPs, 81 of them without an understudy to compare; rests and STOPs at every bit):
+
+| Scenes | Moments | Outcome |
+|---|---|---|
+| target dies: write, read, 100 kHz, it stretches the clock before a byte or an acknowledge, it reboots during or after the write | 3843 | the controller noticed none |
+| target dies at 390 kHz | 345 | noticed none, but `LATE` in 125: the edge of its speed range |
+| target acknowledges late, or refuses the last bytes | 863 | the controller sees no error, also where it should have; in 41, `FAULT` though the target lived |
+| target dies in a read and its host never gave the reply | 380 | 161 with wrong data or a NACK, as without an understudy. The clock is never held, the next write works |
+| target dies in a read and reboots in the middle of it | 380 | 31 with wrong data: it is back without its pointer and talks over the understudy |
+| controller dies: reads, writes, another device's messages, stretching, a slow bus | 2014 | the bus was free again every time; `LATE` in 64, where it died just after an edge |
+| live controller rests for less than d3, or with the clock low | 162 | stayed out |
+| live controller rests for longer than d3 with the clock high | 81 | stepped in at 18, message lost at 3 |
+| live controller sends a STOP out of turn | 81 | stepped in at 3, all in an acknowledge; 39 messages are lost, and 40 without an understudy |
+| Modbus device dies in its reply, exact or 1% off speed | 1230 | the controller noticed none |
 
 Gate level: the tests run some 30 times slower on the gates than on the RTL. The `gl_test` job therefore runs the representative set in test/Makefile;
 `test/gates.sh NETLIST PDK_ROOT [jobs] [pattern]` runs all of them here, side by side.
@@ -123,7 +142,7 @@ setting tells that repair to leave more room. It is luck as well: 20 and 30 gave
 metrics.csv shows 13579 power grid violations. That count is from the check before Project.ExtendPowerStripes connects the memory, as in the organisers'
 SRAM example; the check that counts is the one on the finished layout, in the log of Project.IRDropReport.
 
-Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them, and the 11 of GitHub's `gl_test`.
+Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them, and the 11 of GitHub's `gl_test`. The understudies' programs and tests changed after that, on 25 Dec: their run on the gates is under way.
 
 It took synthesis module by module (below), density 50%, and a hold margin of 0.1 ns after global routing: with 0.05, seven paths failed hold by up to 0.036 ns.
 
@@ -216,10 +235,14 @@ global routing (1 ns). Raising the fan-out limit from 10 to 32 instead failed on
 8. `offer` handles the end of a frame, but nothing aborts a thread stuck in a broken one. The host must stop it.
 9. Under Icarus 12, IHP's cell models show X on every flop: the `delayed_*` nets of their timing checks stay undriven. It is not the design.
    `test/gates.sh` runs the tests on a copy of the models without those nets. GitHub's own gate-level job uses Icarus 13 and the models as they are.
-10. I2C understudies: the target's can't tell a dead target from one that refuses, and acknowledges for both. The tests kill it in writes: what it held in its
-    own registers is lost, unless the understudy's host has a copy. A target that dies while it pulls SDA low with the clock high makes a STOP, which nobody can hide; the next message
-    works. The image for a controller serves the understudy and monitors only. Either may be `LATE` when a device dies within a few clocks
-    of making an edge.
+10. I2C understudies. The target's can't tell a dead target from one that refuses, and acknowledges for both: use it for targets that never refuse.
+    A target that acknowledges later than d1 + d3 after the clock falls also raises `FAULT`, though it lives. For reads it is as good as its host's copy
+    of the registers: where that has a 0 and the target sends a 1, the controller reads 0. Without a reply from its host it stays out of the read, and a
+    dead target shows there. A target that comes back to life in the middle of a read has forgotten its pointer and talks over the understudy.
+    d1 + d3 has to be longer than the target and the controller hold their data after the clock falls, and the clock has to stay low for 32 clocks
+    after that: so one setting doesn't fit 100 and 400 kHz. A device that shorts a line can't be helped.
+    The controller's: a live controller that rests longer than d3 with the clock high and SDA low is taken for dead. A STOP in the middle of an
+    acknowledge isn't recognised. Its image serves the understudy and monitors only. It may be `LATE` when the controller dies within a few clocks of an edge.
 11. Modbus understudy: it needs the same reply as the device, before the device begins. A live device that sends a 1 for the understudy's 0 is taken for
     dead. At most 288 kbit/s. The controller's side is not in the image, and the assembler's check is off for all of it (`.apart`).
 12. No FPGA run. Nothing measured on hardware.
