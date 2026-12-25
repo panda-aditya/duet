@@ -50,6 +50,9 @@ WS2812 and DALI were written with the hardware frozen, to see whether it can do 
 
 The reference devices in [test/models.py](test/models.py) are plain Python, written from the protocols' specifications, and share no code with the programs. They have the same author.
 
+The layout meets 60 MHz in every corner and passes Tiny Tapeout's precheck, and 37 of the tests also pass on its gates
+([details](docs/HANDOFF.md#layout)). Nothing has run on an FPGA or a real chip yet.
+
 - [Instruction set](docs/isa.md) · [Datasheet](docs/info.md) · [Where the project stands](docs/HANDOFF.md)
 
 ```sh
