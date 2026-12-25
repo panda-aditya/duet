@@ -142,7 +142,7 @@ setting tells that repair to leave more room. It is luck as well: 20 and 30 gave
 metrics.csv shows 13579 power grid violations. That count is from the check before Project.ExtendPowerStripes connects the memory, as in the organisers'
 SRAM example; the check that counts is the one on the finished layout, in the log of Project.IRDropReport.
 
-Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them, and the 11 of GitHub's `gl_test`. The understudies' programs and tests changed after that, on 25 Dec: their run on the gates is under way.
+Its gates pass the 37 tests run on them with `test/gates.sh`, USB, HDLC and Modbus among them, and the 11 of GitHub's `gl_test`. The understudies' programs and tests changed after that, on 25 Dec, and all 15 of their tests pass on the same gates: `test/gates.sh NETLIST PDK_ROOT 9 'understudy|dead_controller'`, over an hour.
 
 It took synthesis module by module (below), density 50%, and a hold margin of 0.1 ns after global routing: with 0.05, seven paths failed hold by up to 0.036 ns.
 
